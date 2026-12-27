@@ -41,6 +41,19 @@ make -j
 
 Run `make install PREFIX="$HOME/.local"` to install for your user. No config file is required.
 
+## Development checks
+
+Run `make -j check` to build Shotline and check CLI help, version, errors, and
+config handling. This check uses temporary directories and runs without a
+Wayland session.
+
+From a Wayland desktop, run `make check-hyprland` to test the region editor.
+Install Hyprland with Lua config support, Python 3, `swaybg`, `wtype`, and FFmpeg
+in addition to the build dependencies. The check starts nested Hyprland with
+a virtual output, a private Wayland socket, and temporary files. It verifies
+exact crop dimensions, redacted pixels, and that a failed save preserves the
+region and redaction so you can retry.
+
 ## Hyprland Lua
 
 Put `~/.local/bin` on the PATH seen by Hyprland, or use the executable’s absolute path in your binds. Add the bindings you want to your Lua config.

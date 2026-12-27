@@ -41,4 +41,19 @@ clean:
 	rm -rf build
 
 -include $(OBJECTS:.o=.d)
-.PHONY: all install clean
+.PHONY: all install clean check check-hyprland
+
+check: build/shotline
+	sh tests/cli.sh ./build/shotline
+
+build/wlr-virtual-pointer-unstable-v1.h: tests/wlr-virtual-pointer-unstable-v1.xml | build
+	wayland-scanner client-header '$<' '$@'
+
+build/wlr-virtual-pointer-unstable-v1.c: tests/wlr-virtual-pointer-unstable-v1.xml | build
+	wayland-scanner private-code '$<' '$@'
+
+build/test-drag: tests/drag.c build/wlr-virtual-pointer-unstable-v1.c build/wlr-virtual-pointer-unstable-v1.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(CXXWARNINGS) $(LDFLAGS) $(filter %.c,$^) $(LDLIBS) -o $@
+
+check-hyprland: build/shotline build/test-drag
+	python3 tests/hyprland.py ./build/shotline ./build/test-drag
