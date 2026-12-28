@@ -39,6 +39,7 @@ reject() {
 printf 'accent = invalid\n' >"$XDG_CONFIG_HOME/shotline/config"
 run 0 --help
 grep -q '^Usage:' "$scratch/stdout"
+grep -Fq 'Steps (6)' "$scratch/stdout"
 test ! -s "$scratch/stderr"
 cp "$scratch/stdout" "$scratch/help"
 run 0

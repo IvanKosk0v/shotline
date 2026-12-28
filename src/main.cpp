@@ -60,8 +60,10 @@ Region with no output flag opens the editor. Monitor with no output flag
 saves to the configured directory.
 
 In the region editor, choose Zoom (5), drag around a detail, then click
-inside the crop to place a 2× inset. Use Color to choose a swatch for new
-annotations. Esc closes the picker or discards an unfinished callout.
+inside the crop to place a 2× inset. Choose Steps (6) and click inside
+the crop to place numbered markers. Undo makes a removed number reusable,
+and a fresh selection starts at 1. Use Color for new annotations.
+Esc closes the picker or discards an unfinished callout.
 Esc otherwise cancels the editor with exit status 3.
 )";
 
@@ -246,7 +248,7 @@ ExportFeedback export_image(Image& image, ExportAction action, const Options& op
 int run(int argc, char** argv) {
     const auto options = parse(argc, argv);
     if (options.help) { std::cout << help; return 0; }
-    if (options.version) { std::cout << "shotline 0.1.2\n"; return 0; }
+    if (options.version) { std::cout << "shotline 0.2.0\n"; return 0; }
     if (options.list) {
         Display display;
         for (const auto& out : display.outputs)

@@ -6,13 +6,18 @@ Shotline is a Wayland-native screenshot utility for Hyprland. Press a hotkey to 
 
 [Download the Alacritty demo (MP4)](docs/demo.mp4?raw=true)
 
+For a bug report, press **Print** with the Hyprland binding below and drag
+a crop. Use **Steps** (`6`) to number the relevant UI, **Zoom** (`5`) to
+enlarge a detail, and **Redact** (`4`) to cover private information. Press
+**Ctrl+C** to copy the result and **Ctrl+V** in a GitHub issue to attach it.
+
 ## Try the release
 
-Download `shotline-v0.1.2-linux-x86_64.tar.gz` from the repository’s Releases page, then unpack it and run Shotline on Hyprland.
+Download `shotline-v0.2.0-linux-x86_64.tar.gz` from the [v0.2.0 release](https://github.com/IvanKosk0v/shotline/releases/tag/v0.2.0), then unpack it and run Shotline on Hyprland.
 
 ```sh
-tar -xzf shotline-v0.1.2-linux-x86_64.tar.gz
-cd shotline-v0.1.2-linux-x86_64
+tar -xzf shotline-v0.2.0-linux-x86_64.tar.gz
+cd shotline-v0.2.0-linux-x86_64
 ./shotline region
 ./shotline monitor --stdout > capture.png
 ```
@@ -55,8 +60,8 @@ in addition to the build dependencies. The check starts nested Hyprland with
 a virtual output, a private Wayland socket, and a synthetic desktop. It checks
 crop dimensions, exact 2× inset pixels, annotation colors, the Zoom icon,
 redaction, undo, draft cancellation, crop changes, save retry, stdout, and
-clipboard persistence. It also checks inset geometry on a rotated output at
-fractional scale.
+clipboard persistence. It also checks inset geometry and numbered marker
+pixels on a rotated output at fractional scale.
 
 ## Hyprland Lua
 
@@ -71,10 +76,10 @@ hl.bind("SHIFT + Print", hl.dsp.exec_cmd("shotline monitor --copy"))
 
 Drag to select an area on one monitor. Drag the selection's edges or corners to resize it. Choose **Move** and drag inside the selection to reposition it. Drag from outside the selection to start a fresh one.
 
-Move and resize keep annotations anchored to the screenshot pixels they cover. A fresh selection clears the previous markup. The toolbar offers arrow, rectangle, freehand, solid redaction, zoom, undo, copy, and save.
+Move and resize keep annotations anchored to the screenshot pixels they cover. A fresh selection clears the previous markup.
 
 Open **Color** and choose a swatch for your next arrow, rectangle, pen stroke,
-or Zoom callout. Existing annotations keep their colors. The first swatch
+Zoom callout, or step marker. Existing annotations keep their colors. The first swatch
 uses the configured accent. Solid redaction stays black.
 
 Choose **Zoom** or press `5`, drag around a detail, then click inside the crop
@@ -84,10 +89,15 @@ detail. Each placed callout can be undone in one step. Move or resize the crop
 to include both the detail and inset whenever you want the callout to appear.
 Redactions of the source appear in the inset even if added after placement.
 
+Choose **Steps** or press `6`, then click inside the crop to place markers
+starting at **1**. Each click uses the next number. Undoing a marker makes
+its number available again. A fresh selection restarts the numbering.
+
 | Shortcut | Action |
 | --- | --- |
 | `1`–`4` | Arrow, rectangle, pen, redaction |
 | `5` | Zoom callout |
+| `6` | Numbered step markers |
 | `M` | Move the selection by dragging inside it |
 | `Ctrl+Z` | Undo |
 | `R` | Start a new selection |

@@ -235,6 +235,10 @@ def smoke(stack, root, parent, shotline, drag):
         gesture(*detail_drag)
         click(placement)
 
+    def place_step():
+        key("-k", "6")
+        click((x + 144, y + 144))
+
     def stdout_crop(child, expected_size=(w, h)):
         key(*enter)
         png = finish(child)
@@ -253,6 +257,7 @@ def smoke(stack, root, parent, shotline, drag):
     key("-M", "ctrl", "-k", "z", "-m", "ctrl")
     key("-k", "4")
     gesture(x + 36, y + 36, x + 48, y + 48)
+    place_step()
     # Save while the Zoom tool is previewing another inset.
     key("-k", "5")
     gesture(x + 96, y + 24, x + 112, y + 40)
@@ -325,12 +330,15 @@ def smoke(stack, root, parent, shotline, drag):
 
     editor = open_editor("fresh", "--stdout")
     place()
+    key("-k", "6")
+    click((x + 100, y + 100))
     gesture(x - 16, y - 16, x + w, y + h)
     if stdout_crop(editor, (w + 16, h + 16)) != area(original, WIDTH, x - 16, y - 16, w + 16, h + 16):
-        raise RuntimeError("a fresh crop retained an earlier callout")
+        raise RuntimeError("a fresh crop retained an earlier callout or step")
 
     editor = open_editor("committed", "--stdout")
     place()
+    place_step()
     committed = stdout_crop(editor)
     expected = bytearray(committed)
     redact(expected, w, 36, 36, 12, 12)
@@ -340,6 +348,7 @@ def smoke(stack, root, parent, shotline, drag):
 
     editor = open_editor("copy", "--stdout")
     place()
+    place_step()
     key("-k", "5")
     gesture(x + 96, y + 24, x + 112, y + 40)
     key("-M", "ctrl", "-k", "c", "-m", "ctrl")
@@ -354,36 +363,37 @@ def smoke(stack, root, parent, shotline, drag):
 
     def toolbar_frame(hovered):
         pixels = pixel_data(capture(), env)
-        if (max(pixel(pixels, WIDTH, 185, 493)) < 50 and
-                (max(pixel(pixels, WIDTH, 433, 518)) > 75) == hovered):
+        if (max(pixel(pixels, WIDTH, 158, 493)) < 50 and
+                (max(pixel(pixels, WIDTH, 406, 518)) > 75) == hovered):
             return pixels
         return None
 
     plain = wait_for("unselected Zoom icon", lambda: toolbar_frame(False), editor)
-    checked([drag, "436", "530", *map(str, logical)], env)
+    checked([drag, "409", "530", *map(str, logical)], env)
     hovered = wait_for("hovered Zoom icon", lambda: toolbar_frame(True), editor)
-    if any(max(area(frame, WIDTH, 395, 513, 6, 12)) > 125 for frame in (plain, hovered)):
+    if any(max(area(frame, WIDTH, 368, 513, 6, 12)) > 125 for frame in (plain, hovered)):
         raise RuntimeError("the Zoom icon has a stray stroke outside its bounds")
 
-    color_button = (470, 518)
+    color_button = (497, 518)
     click(color_button)
     key("-k", "Escape")
     click(color_button)
-    click((400, 568))  # Red.
+    click((427, 568))  # Red.
     key("-k", "2")
     gesture(x + 32, y + 208, x + 96, y + 248)
     click(color_button)
-    click((512, 568))  # Blue.
+    click((539, 568))  # Blue.
     place()
     click(color_button)
-    click((456, 568))  # Yellow.
+    click((483, 568))  # Yellow.
+    place_step()
     key("-k", "2")
     gesture(x + 104, y + 208, x + 160, y + 248)
     key("-k", "4")
     gesture(x + 160, y + 32, x + 172, y + 44)
     rgb = stdout_crop(editor)
     samples = {(64, 208): "ff626c", (23, 48): "70a9ff",
-               (132, 208): "ffdc5c", (165, 38): "000000"}
+               (132, 208): "ffdc5c", (134, 144): "ffdc5c", (165, 38): "000000"}
     for (px, py), expected in samples.items():
         actual = pixel(rgb, w, px, py).hex()
         if actual != expected:
@@ -412,18 +422,65 @@ def smoke(stack, root, parent, shotline, drag):
         )
 
     x = 128
+    crop = (x, y, x + w, y + h)
     detail_drag = (x + 24, y + 24, x + 72, y + 72)
     placement = (x + 240, y + 144)
-    editor = open_editor("rotated", "--stdout", region=(x, y, x + w, y + h))
+    config = root / "steps.conf"
+    config.write_text("accent = #70a9ff\n", encoding="utf-8")
+    editor = open_editor("rotated", "--stdout", "--config", config, region=crop)
     place()
     key("-k", "4")
     gesture(x + 29, y + 29, x + 41, y + 41)
+    click((300, 518))  # Steps toolbar button.
+    click((x + 80, y + 192))
+    click((x + 132, y + 192))
     rgb = stdout_crop(editor, (480, 360))
     expected = bytearray(area(rotated_pixels, HEIGHT, 190, 270, 60, 60))
     redact(expected, 60, 6, 6, 16, 16)
     if area(rgb, 480, 30, 30, 60, 60) != expected:
         raise RuntimeError("rotated source or fractional redaction bounds are incorrect")
     check_inset(rgb, 480, 240, 120, expected, 60, 60)
+
+    def step_pixels(frame, stride, px, py):
+        # The centered interior contains only the solid fill and the number glyph.
+        return area(frame, stride, px - 9, py - 8, 18, 16)
+
+    first = step_pixels(rgb, 480, 100, 240)
+    second = step_pixels(rgb, 480, 165, 240)
+    fill = bytes.fromhex("70a9ff")
+    ink = bytes.fromhex("11151e")
+    for patch in (first, second):
+        colors = {patch[i:i + 3] for i in range(0, len(patch), 3)}
+        if not {fill, ink} <= colors:
+            raise RuntimeError("step glyph or annotation color missing from the exported crop")
+    if first == second:
+        raise RuntimeError("two consecutive steps rendered the same number")
+
+    undo = ["-M", "ctrl", "-k", "z", "-m", "ctrl"]
+    editor = open_editor("steps-move", "--stdout", "--config", config, region=crop)
+    key("-k", "6")
+    click((x + 80, y + 192))
+    click((x + 132, y + 192))
+    key(*undo)
+    click((x + 172, y + 192))
+    key("-k", "m")
+    gesture(x + 200, y + 160, x + 216, y + 168)
+    gesture(x + 16, y + 160, x + 20, y + 160)
+    moved = stdout_crop(editor, (475, 360))
+    if (step_pixels(moved, 475, 75, 230) != first or
+            step_pixels(moved, 475, 190, 230) != second):
+        raise RuntimeError("step numbering or pixel anchors changed after undo, move, or resize")
+    if step_pixels(moved, 475, 140, 230) != step_pixels(rotated_pixels, HEIGHT, 325, 480):
+        raise RuntimeError("the undone step remained in the export")
+
+    editor = open_editor("steps-fresh", "--stdout", "--config", config, region=crop)
+    key("-k", "6")
+    click((x + 80, y + 192))
+    gesture(x - 16, y - 16, x + w, y + h)
+    click((x + 132, y + 192))
+    fresh = stdout_crop(editor, (500, 380))
+    if step_pixels(fresh, 500, 185, 260) != first:
+        raise RuntimeError("a fresh crop did not restart step numbering")
 
 
 def main():
@@ -450,7 +507,7 @@ def main():
                 if contents:
                     print(f"{log.name}:\n{contents}", file=sys.stderr)
             raise
-    print("Hyprland smoke check passed: editor actions, colors, Zoom pixels and icon, "
+    print("Hyprland smoke check passed: editor actions, colors, step markers, Zoom pixels and icon, "
           "redaction, save retry, stdout, clipboard, scaling, and rotation.")
 
 

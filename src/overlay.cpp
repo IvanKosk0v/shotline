@@ -93,11 +93,11 @@ std::string fit_feedback(cairo_t* cr, std::string text, double width) {
     return first == starts.end() ? prefix : prefix + text.substr(*first);
 }
 
-enum class Tool { arrow, box, pen, redact, zoom, palette, move, undo, copy, save };
-constexpr std::array tools{Tool::arrow, Tool::box, Tool::pen, Tool::redact, Tool::zoom, Tool::palette, Tool::move,
-                           Tool::undo, Tool::copy, Tool::save};
-constexpr std::array names{"Arrow", "Box", "Pen", "Redact", "Zoom", "Color", "Move", "Undo", "Copy", "Save"};
-constexpr std::array<double, tools.size()> widths{55, 47, 47, 66, 55, 55, 55, 54, 59, 59};
+enum class Tool { arrow, box, pen, redact, zoom, steps, palette, move, undo, copy, save };
+constexpr std::array tools{Tool::arrow, Tool::box, Tool::pen, Tool::redact, Tool::zoom, Tool::steps,
+                           Tool::palette, Tool::move, Tool::undo, Tool::copy, Tool::save};
+constexpr std::array names{"Arrow", "Box", "Pen", "Redact", "Zoom", "Steps", "Color", "Move", "Undo", "Copy", "Save"};
+constexpr std::array<double, tools.size()> widths{55, 47, 47, 66, 55, 54, 55, 55, 54, 59, 59};
 constexpr double bar_width = [] {
     double total = 12;
     for (auto width : widths) total += width;
@@ -208,6 +208,14 @@ void draw_icon(cairo_t* cr, Tool tool, double x, double y, Color annotation_colo
             move(cr, {5, 7.5}); line(cr, {10, 7.5});
             move(cr, {7.5, 5}); line(cr, {7.5, 10});
             break;
+        case Tool::steps:
+            move(cr, {2.5, 4.5}); line(cr, {4.5, 2.5}); line(cr, {4.5, 7.5});
+            move(cr, {2.5, 11.5});
+            cairo_curve_to(cr, 3, 9.5, 6.5, 10, 5.5, 12.5);
+            line(cr, {2.5, 15.5}); line(cr, {6, 15.5});
+            move(cr, {9, 5}); line(cr, {16, 5});
+            move(cr, {9, 13}); line(cr, {16, 13});
+            break;
         case Tool::palette:
             rounded(cr, {2, 2, 14, 14}, 4);
             color(cr, annotation_color);
@@ -255,6 +263,38 @@ struct Callout {
     Rect detail, inset;
     Color color;
 };
+
+struct Step {
+    Point position;  // Native screenshot pixels.
+    Color color;
+    size_t number;
+};
+
+void draw_step(cairo_t* cr, const Step& step, const cairo_matrix_t& matrix) {
+    cairo_save(cr);
+    cairo_identity_matrix(cr);
+    cairo_translate(cr, matrix.x0, matrix.y0);
+    cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, 16);
+    const auto text = std::to_string(step.number);
+    cairo_text_extents_t glyph{};
+    cairo_text_extents(cr, text.c_str(), &glyph);
+    const auto [x, y] = step.position;
+    constexpr double radius = 13;
+    const double half_width = std::max(radius, glyph.width / 2 + 6);
+    rounded(cr, {x - half_width, y - radius, 2 * half_width, 2 * radius}, radius);
+    color(cr, step.color);
+    cairo_fill_preserve(cr);
+    const auto [r, g, b] = step.color;
+    const auto foreground = .2126 * r + .7152 * g + .0722 * b > .48 ? rgb(0x11151e) : rgb(0xffffff);
+    color(cr, foreground);
+    cairo_set_line_width(cr, 1);
+    cairo_stroke(cr);
+    cairo_move_to(cr, x - glyph.x_bearing - glyph.width / 2, y - glyph.y_bearing - glyph.height / 2);
+    cairo_show_text(cr, text.c_str());
+    cairo_new_path(cr);
+    cairo_restore(cr);
+}
 
 constexpr int zoom_factor = 2;
 
@@ -360,7 +400,7 @@ private:
     Tool tool{Tool::arrow};
     bool palette_open{};
     size_t selected_color{};
-    std::vector<std::variant<Mark, Callout>> edits;
+    std::vector<std::variant<Mark, Callout, Step>> edits;
     std::optional<Mark> pending;
     std::optional<Rect> zoom_detail;
     std::optional<ExportAction> requested_export;
@@ -385,10 +425,12 @@ private:
     std::optional<Tool> hovered() const;
     void update_cursor();
     void set_pointer(Point p);
+    void add_step(Point point);
     void press(bool down);
     void activate(Tool selected);
     void key(uint32_t key);
     Rect pixel_bounds(Rect r) const;
+    Point pixel_point(Point point) const;
     std::optional<Callout> zoom_preview() const;
     void draw_callout(cairo_t* cr, cairo_surface_t* background, Rect crop, const Callout& callout);
     void draw_edits(cairo_t* cr, cairo_surface_t* background, Rect region, bool preview);
@@ -500,6 +542,18 @@ void Overlay::set_pointer(Point p) {
     dirty = true;
 }
 
+void Overlay::add_step(Point point) {
+    size_t number = 1;
+    for (auto edit = edits.rbegin(); edit != edits.rend(); ++edit) {
+        if (const auto* step = std::get_if<Step>(&*edit)) {
+            number = step->number + 1;
+            break;
+        }
+    }
+    const auto position = pixel_point(point);
+    edits.emplace_back(Step{position, annotation_color(selected_color), number});
+}
+
 void Overlay::press(bool down) {
     if (done || exported || requested_export) return;
     if (down) {
@@ -537,13 +591,19 @@ void Overlay::press(bool down) {
                 drag = SelectionDrag{DragKind::select, mouse};
             } else if (tool == Tool::move) {
                 drag = SelectionDrag{DragKind::move, mouse, *selection};
+            } else if (tool == Tool::steps) {
+                add_step(mouse);
             } else {
                 pending = Mark{tool, annotation_color(selected_color), {mouse, mouse}};
             }
         }
     } else if (drag) {
         const auto rect = drag->region(mouse, width, height);
-        if (rect.w >= minimum_region && rect.h >= minimum_region) {
+        // A click just inside an edge can place a step. Dragging still resizes it.
+        if (tool == Tool::steps && drag->kind == DragKind::resize && drag->original.contains(drag->anchor)
+            && std::hypot(mouse.x - drag->anchor.x, mouse.y - drag->anchor.y) < minimum_region) {
+            add_step(drag->anchor);
+        } else if (rect.w >= minimum_region && rect.h >= minimum_region) {
             if (drag->kind == DragKind::select) edits.clear();
             selection = rect;
             if (!edit) requested_export = ExportAction::default_destination;
@@ -614,7 +674,7 @@ void Overlay::key(uint32_t code) {
     if (ctrl && symbol == XKB_KEY_c) activate(Tool::copy);
     if (ctrl && symbol == XKB_KEY_s) activate(Tool::save);
     if (ctrl && symbol == XKB_KEY_z) activate(Tool::undo);
-    if (!ctrl && symbol >= XKB_KEY_1 && symbol <= XKB_KEY_5) activate(tools[symbol - XKB_KEY_1]);
+    if (!ctrl && symbol >= XKB_KEY_1 && symbol <= XKB_KEY_6) activate(tools[symbol - XKB_KEY_1]);
     if (!ctrl && symbol == XKB_KEY_m) activate(Tool::move);
     if (!ctrl && symbol == XKB_KEY_r) {
         palette_open = false;
@@ -700,8 +760,11 @@ Rect Overlay::pixel_bounds(Rect r) const {
 
 std::optional<Callout> Overlay::zoom_preview() const {
     if (!zoom_detail) return {};
-    const Point pointer{mouse.x * source.width / width, mouse.y * source.height / height};
-    return place_callout(*zoom_detail, pixel_bounds(*selection), pointer, annotation_color(selected_color));
+    return place_callout(*zoom_detail, pixel_bounds(*selection), pixel_point(mouse), annotation_color(selected_color));
+}
+
+Point Overlay::pixel_point(Point point) const {
+    return {point.x * source.width / width, point.y * source.height / height};
 }
 
 void Overlay::draw_callout(cairo_t* cr, cairo_surface_t* background, Rect crop, const Callout& callout) {
@@ -760,8 +823,10 @@ void Overlay::draw_edits(cairo_t* cr, cairo_surface_t* background, Rect region, 
         if (const auto callout = zoom_preview())
             draw_callout(cr, background, crop, *callout);
     cairo_restore(cr);
-    for (const auto& edit : edits)
+    for (const auto& edit : edits) {
         if (const auto* mark = std::get_if<Mark>(&edit)) draw_mark(cr, *mark);
+        if (const auto* step = std::get_if<Step>(&edit)) draw_step(cr, *step, matrix);
+    }
 }
 
 void Overlay::draw_palette(cairo_t* cr) {
