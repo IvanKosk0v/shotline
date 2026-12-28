@@ -12,8 +12,7 @@ import time
 from contextlib import ExitStack
 
 OUTPUT = "SHOTLINE-TEST"
-WIDTH, HEIGHT = 1024, 768
-BACKGROUND = bytes.fromhex("315478")
+WIDTH, HEIGHT = 1000, 750
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 TIMEOUT = 10
 
@@ -89,7 +88,7 @@ def json_command(command, env):
     return []
 
 
-def smoke(stack, root, parent, shotline, drag):
+def desktop(stack, root, parent):
     config = root / "hyprland.lua"
     config.write_text(
         "hl.config({\n"
@@ -138,60 +137,297 @@ def smoke(stack, root, parent, shotline, drag):
         )
 
     wait_for("headless test output", test_output_ready, compositor)
-    background = start(stack, ["swaybg", "-o", OUTPUT, "-c", "#315478"], env, root / "background.log")
+    return env, ctl, compositor
+
+
+def area(rgb, stride, x, y, width, height):
+    return b"".join(
+        rgb[3 * (row * stride + x):3 * (row * stride + x + width)]
+        for row in range(y, y + height)
+    )
+
+
+def check_inset(rgb, stride, x, y, detail, width, height):
+    doubled = bytearray()
+    for row in range(height):
+        start = 3 * row * width
+        line = b"".join(detail[i:i + 3] * 2 for i in range(start, start + width * 3, 3))
+        doubled.extend(line * 2)
+    if area(rgb, stride, x, y, width * 2, height * 2) != doubled:
+        raise RuntimeError("inset pixels do not exactly double the redacted source")
+
+
+def redact(rgb, stride, x, y, width, height):
+    for row in range(y, y + height):
+        start = 3 * (row * stride + x)
+        rgb[start:start + 3 * width] = bytes(3 * width)
+
+
+def smoke(stack, root, parent, shotline, drag):
+    env, ctl, compositor = desktop(stack, root, parent)
     target = ["--monitor", OUTPUT]
-    x, y = 256, 192
-    crop_width, crop_height = 384, 288
+    # Distinct adjacent rows and columns detect offsets, interpolation, and incorrect rotation.
+    pattern = bytes(
+        channel
+        for y in range(HEIGHT)
+        for x in range(WIDTH)
+        for channel in (32 + x % 191, 32 + y % 193, 32 + (x + 3 * y) % 197)
+    )
+    wallpaper = root / "pattern.ppm"
+    wallpaper.write_bytes(f"P6\n{WIDTH} {HEIGHT}\n255\n".encode() + pattern)
+    background = start(stack, ["swaybg", "-o", OUTPUT, "-i", wallpaper, "-m", "stretch"],
+                       env, root / "background.log")
+
+    def capture():
+        return checked([shotline, "monitor", *target, "--stdout"], env)
 
     def background_ready():
-        png = checked([shotline, "monitor", *target, "--stdout"], env)
-        return size(png) == (WIDTH, HEIGHT) and pixel(pixel_data(png, env), WIDTH, x, y) == BACKGROUND
+        png = capture()
+        return size(png) == (WIDTH, HEIGHT) and pixel(pixel_data(png, env), WIDTH, 16, 16) == (
+            pixel(pattern, WIDTH, 16, 16)
+        )
 
-    wait_for("known background color in monitor capture", background_ready, background)
+    def park_pointer(logical):
+        # Headless outputs can composite a software cursor into the capture.
+        checked([drag, *map(str, (64, 16, *logical))], env)
+
+    park_pointer((WIDTH, HEIGHT))
+    wait_for("synthetic pattern in monitor capture", background_ready, background)
+    original = pixel_data(capture(), env)
+    x, y, w, h = 256, 192, 384, 288
+    logical = WIDTH, HEIGHT
+    crop = (x, y, x + w, y + h)
+    detail_drag = (x + 24, y + 24, x + 72, y + 72)
+    placement = (x + 240, y + 144)
+    inbox = (192, 96)
+    enter = ["-k", "Return"]
+
+    def key(*args):
+        checked(["wtype", *args], env)
+
+    def gesture(x1, y1, x2, y2):
+        checked([drag, *map(str, (x1, y1, x2, y2, *logical))], env)
+
+    def click(point):
+        gesture(*point, *point)
+
+    def open_editor(name, *destination, region=crop):
+        park_pointer(logical)
+        wait_for("desktop after the previous editor closed", background_ready, background)
+        child = start(stack, [shotline, "region", *target, "--edit", *destination],
+                      env, root / f"{name}.log", stdout=subprocess.PIPE)
+
+        def ready():
+            return b"namespace: shotline" in checked([*ctl, "layers"], env)
+
+        wait_for("Shotline overlay", ready, child)
+        gesture(*region)
+        return child
+
+    def finish(child, status=0):
+        stdout, _ = child.communicate(timeout=TIMEOUT)
+        if child.returncode != status:
+            raise RuntimeError(f"editor exited {child.returncode}, expected {status}")
+        return stdout
+
+    def place():
+        key("-k", "5")
+        gesture(*detail_drag)
+        click(placement)
+
+    def stdout_crop(child, expected_size=(w, h)):
+        key(*enter)
+        png = finish(child)
+        if size(png) != expected_size:
+            raise RuntimeError(f"unexpected crop dimensions {size(png)}, expected {expected_size}")
+        return pixel_data(png, env)
+
     output = root / "shot.png"
     existing = b"keep this existing file\n"
     output.write_bytes(existing)
-    editor_log = root / "editor.log"
-    editor = start(stack, [shotline, "region", *target, "--edit", "--output", output],
-                   env, editor_log, stdout=subprocess.PIPE)
-
-    def editor_ready():
-        result = run([*ctl, "layers"], env)
-        return result.returncode == 0 and b"namespace: shotline" in result.stdout
-
-    wait_for("Shotline overlay", editor_ready, editor)
-    checked([drag, *map(str, (x, y, x + crop_width, y + crop_height, WIDTH, HEIGHT))], env)
-    checked(["wtype", "-k", "4"], env)
-    checked([drag, *map(str, (x + 24, y + 24, x + 72, y + 72, WIDTH, HEIGHT))], env)
-    save = ["wtype", "-M", "ctrl", "-k", "s", "-m", "ctrl"]
-    checked(save, env)
+    editor = open_editor("retry", "--output", output)
+    place()
+    # Undo a second callout without affecting the first.
+    gesture(x + 96, y + 24, x + 112, y + 40)
+    click((x + 288, y + 224))
+    key("-M", "ctrl", "-k", "z", "-m", "ctrl")
+    key("-k", "4")
+    gesture(x + 36, y + 36, x + 48, y + 48)
+    # Save while the Zoom tool is previewing another inset.
+    key("-k", "5")
+    gesture(x + 96, y + 24, x + 112, y + 40)
+    save = ["-M", "ctrl", "-k", "s", "-m", "ctrl"]
+    key(*save)
     wait_for("save collision with the editor still open",
-             lambda: b"File exists" in editor_log.read_bytes(), editor)
+             lambda: b"File exists" in (root / "retry.log").read_bytes(), editor)
     if output.read_bytes() != existing:
         raise RuntimeError("failed export overwrote the existing file")
-
     output.rename(root / "original")
-    checked(save, env)
-    stdout, _ = editor.communicate(timeout=TIMEOUT)
-    if editor.returncode != 0 or stdout != (str(output) + "\n").encode():
-        raise RuntimeError(f"retry failed (exit {editor.returncode}, stdout {stdout!r})")
+    key(*save)
+    if finish(editor) != (str(output) + "\n").encode():
+        raise RuntimeError("save retry did not report the exported path")
 
     png = output.read_bytes()
-    if size(png) != (crop_width, crop_height):
+    if size(png) != (w, h):
         raise RuntimeError(f"unexpected crop dimensions {size(png)}")
     rgb = pixel_data(png, env)
-    black = bytes(3)
-    for row in range(24, 72):
-        start_at = 3 * (row * crop_width + 24)
-        if rgb[start_at:start_at + 48 * 3] != black * 48:
-            raise RuntimeError(f"redaction did not replace all covered pixels in row {row}")
-    neighbors = ((23, 24), (72, 24), (24, 23), (24, 72), (0, 0))
-    if any(pixel(rgb, crop_width, px, py) != BACKGROUND for px, py in neighbors):
-        raise RuntimeError("pixels outside the redaction changed")
+    expected = bytearray(area(original, WIDTH, x + 24, y + 24, 48, 48))
+    redact(expected, 48, 12, 12, 12, 12)
+    if area(rgb, w, 24, 24, 48, 48) != expected:
+        raise RuntimeError("redaction changed pixels beyond its bounds or left pixels uncovered")
+    check_inset(rgb, w, *inbox, expected, 48, 48)
+    saved = rgb
+
+    # A too-large source can be replaced without exiting the tool. Esc cancels the
+    # next draft only, and changing tools discards a draft before Enter exports.
+    editor = open_editor("drafts", "--stdout")
+    key("-k", "5")
+    gesture(x + 16, y + 16, x + 260, y + 160)
+    click(placement)
+    gesture(*detail_drag)
+    key("-k", "Escape")
+    click(placement)
+    gesture(*detail_drag)
+    key("-k", "1", "-k", "5")
+    click(placement)
+    gesture(*detail_drag)
+    if stdout_crop(editor) != area(original, WIDTH, x, y, w, h):
+        raise RuntimeError("a cancelled draft was exported")
+    editor = open_editor("escape", "--stdout")
+    key("-k", "5")
+    gesture(*detail_drag)
+    key("-k", "Escape", "-k", "Escape")
+    if finish(editor, status=3):
+        raise RuntimeError("cancelling the editor emitted stdout")
+
+    editor = open_editor("move", "--stdout")
+    place()
+    key("-k", "m")
+    gesture(x + 150, y + 150, x + 230, y + 150)
+    if stdout_crop(editor) != area(original, WIDTH, x + 80, y, w, h):
+        raise RuntimeError("moving the crop showed a partially excluded callout")
+
+    editor = open_editor("resize-excluded", "--stdout")
+    place()
+    gesture(x + w, y + 100, x + 240, y + 100)
+    if stdout_crop(editor, (240, h)) != area(original, WIDTH, x, y, 240, h):
+        raise RuntimeError("resizing the crop showed a partially excluded callout")
+
+    editor = open_editor("resize-restored", "--stdout")
+    place()
+    # Resize to cut through the inset, then re-include it at a different crop origin.
+    gesture(x + w, y + 100, x + 240, y + 100)
+    gesture(x + 240, y + 100, x + w, y + 100)
+    gesture(x, y + 100, x + 8, y + 100)
+    rgb = stdout_crop(editor, (w - 8, h))
+    check_inset(rgb, w - 8, inbox[0] - 8, inbox[1],
+                area(original, WIDTH, x + 24, y + 24, 48, 48), 48, 48)
+
+    editor = open_editor("fresh", "--stdout")
+    place()
+    gesture(x - 16, y - 16, x + w, y + h)
+    if stdout_crop(editor, (w + 16, h + 16)) != area(original, WIDTH, x - 16, y - 16, w + 16, h + 16):
+        raise RuntimeError("a fresh crop retained an earlier callout")
+
+    editor = open_editor("committed", "--stdout")
+    place()
+    committed = stdout_crop(editor)
+    expected = bytearray(committed)
+    redact(expected, w, 36, 36, 12, 12)
+    redact(expected, w, inbox[0] + 24, inbox[1] + 24, 24, 24)
+    if saved != expected:
+        raise RuntimeError("save retry included the undone callout or an unplaced draft")
+
+    editor = open_editor("copy", "--stdout")
+    place()
+    key("-k", "5")
+    gesture(x + 96, y + 24, x + 112, y + 40)
+    key("-M", "ctrl", "-k", "c", "-m", "ctrl")
+    if finish(editor):
+        raise RuntimeError("editor Copy emitted stdout")
+    clipboard = checked(["wl-paste", "--no-newline", "--type", "image/png"], env)
+    if size(clipboard) != (w, h) or pixel_data(clipboard, env) != committed:
+        raise RuntimeError("clipboard paste differs from the committed callout")
+
+    # Check the gap between the Redact label and the Zoom lens before and during hover.
+    editor = open_editor("colors", "--stdout")
+
+    def toolbar_frame(hovered):
+        pixels = pixel_data(capture(), env)
+        if (max(pixel(pixels, WIDTH, 185, 493)) < 50 and
+                (max(pixel(pixels, WIDTH, 433, 518)) > 75) == hovered):
+            return pixels
+        return None
+
+    plain = wait_for("unselected Zoom icon", lambda: toolbar_frame(False), editor)
+    checked([drag, "436", "530", *map(str, logical)], env)
+    hovered = wait_for("hovered Zoom icon", lambda: toolbar_frame(True), editor)
+    if any(max(area(frame, WIDTH, 395, 513, 6, 12)) > 125 for frame in (plain, hovered)):
+        raise RuntimeError("the Zoom icon has a stray stroke outside its bounds")
+
+    color_button = (470, 518)
+    click(color_button)
+    key("-k", "Escape")
+    click(color_button)
+    click((400, 568))  # Red.
+    key("-k", "2")
+    gesture(x + 32, y + 208, x + 96, y + 248)
+    click(color_button)
+    click((512, 568))  # Blue.
+    place()
+    click(color_button)
+    click((456, 568))  # Yellow.
+    key("-k", "2")
+    gesture(x + 104, y + 208, x + 160, y + 248)
+    key("-k", "4")
+    gesture(x + 160, y + 32, x + 172, y + 44)
+    rgb = stdout_crop(editor)
+    samples = {(64, 208): "ff626c", (23, 48): "70a9ff",
+               (132, 208): "ffdc5c", (165, 38): "000000"}
+    for (px, py), expected in samples.items():
+        actual = pixel(rgb, w, px, py).hex()
+        if actual != expected:
+            raise RuntimeError(f"annotation at ({px}, {py}) has color {actual}, expected {expected}")
+
+    monitor = (f'hl.monitor({{ output = "{OUTPUT}", mode = "{WIDTH}x{HEIGHT}@60", '
+               'position = "0x0", scale = 1.25, transform = 1 })')
+    checked([*ctl, "eval", monitor], env)
+
+    def rotated():
+        return any(m["name"] == OUTPUT and m["scale"] == 1.25 and m["transform"] == 1
+                   for m in json_command([*ctl, "-j", "monitors"], env))
+
+    wait_for("rotated, fractionally scaled output", rotated, compositor)
+    logical = (600, 800)
+    park_pointer(logical)
+    baseline = capture()
+    if size(baseline) != (HEIGHT, WIDTH):
+        raise RuntimeError(f"unexpected rotated monitor size {size(baseline)}")
+    rotated_pixels = pixel_data(baseline, env)
+
+    def background_ready():
+        png = capture()
+        return size(png) == (HEIGHT, WIDTH) and (
+            pixel(pixel_data(png, env), HEIGHT, 16, 16) == pixel(rotated_pixels, HEIGHT, 16, 16)
+        )
+
+    x = 128
+    detail_drag = (x + 24, y + 24, x + 72, y + 72)
+    placement = (x + 240, y + 144)
+    editor = open_editor("rotated", "--stdout", region=(x, y, x + w, y + h))
+    place()
+    key("-k", "4")
+    gesture(x + 29, y + 29, x + 41, y + 41)
+    rgb = stdout_crop(editor, (480, 360))
+    expected = bytearray(area(rotated_pixels, HEIGHT, 190, 270, 60, 60))
+    redact(expected, 60, 6, 6, 16, 16)
+    if area(rgb, 480, 30, 30, 60, 60) != expected:
+        raise RuntimeError("rotated source or fractional redaction bounds are incorrect")
+    check_inset(rgb, 480, 240, 120, expected, 60, 60)
 
 
 def main():
-    for command in ("Hyprland", "hyprctl", "swaybg", "wtype", "ffmpeg"):
+    for command in ("Hyprland", "hyprctl", "swaybg", "wtype", "ffmpeg", "wl-paste"):
         if shutil.which(command) is None:
             raise RuntimeError(f"missing test dependency: {command}")
     parent = Path(os.environ.get("WAYLAND_DISPLAY", "wayland-0"))
@@ -214,7 +450,8 @@ def main():
                 if contents:
                     print(f"{log.name}:\n{contents}", file=sys.stderr)
             raise
-    print("Hyprland smoke check passed: crop size, solid redaction, and save retry.")
+    print("Hyprland smoke check passed: editor actions, colors, Zoom pixels and icon, "
+          "redaction, save retry, stdout, clipboard, scaling, and rotation.")
 
 
 if __name__ == "__main__":

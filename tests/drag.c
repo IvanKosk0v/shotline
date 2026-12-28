@@ -33,8 +33,8 @@ static int move(struct wl_display *display, struct zwlr_virtual_pointer_v1 *poin
 }
 
 int main(int argc, char **argv) {
-    if (argc != 7) {
-        fputs("usage: drag X1 Y1 X2 Y2 WIDTH HEIGHT\n", stderr);
+    if (argc != 5 && argc != 7) {
+        fputs("usage: drag X Y [X2 Y2] WIDTH HEIGHT\n", stderr);
         return 2;
     }
     struct wl_display *display = wl_display_connect(NULL);
@@ -48,8 +48,10 @@ int main(int argc, char **argv) {
     if (wl_display_roundtrip(display) >= 0 && manager) {
         struct zwlr_virtual_pointer_v1 *pointer =
             zwlr_virtual_pointer_manager_v1_create_virtual_pointer(manager, NULL);
-        const int width = atoi(argv[5]), height = atoi(argv[6]);
-        if (move(display, pointer, atoi(argv[1]), atoi(argv[2]), width, height) >= 0) {
+        const int width = atoi(argv[argc - 2]), height = atoi(argv[argc - 1]);
+        status = move(display, pointer, atoi(argv[1]), atoi(argv[2]), width, height) < 0;
+        if (status == 0 && argc == 7) {
+            status = 1;
             zwlr_virtual_pointer_v1_button(pointer, 1, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
             zwlr_virtual_pointer_v1_frame(pointer);
             if (wl_display_roundtrip(display) >= 0 &&

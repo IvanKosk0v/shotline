@@ -11,6 +11,7 @@
 #include <string_view>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <variant>
 #include <xkbcommon/xkbcommon.h>
 
 namespace {
@@ -23,6 +24,10 @@ struct Rect {
         return p.x >= x && p.x < x + w && p.y >= y && p.y < y + h;
     }
 
+    bool encloses(Rect r) const {
+        return r.x >= x && r.y >= y && r.x + r.w <= x + w && r.y + r.h <= y + h;
+    }
+
     Point constrain(Point p) const {
         return {std::clamp(p.x, x, x + w), std::clamp(p.y, y, y + h)};
     }
@@ -30,6 +35,11 @@ struct Rect {
 
 Rect bounds(Point a, Point b) {
     return {std::min(a.x, b.x), std::min(a.y, b.y), std::abs(a.x - b.x), std::abs(a.y - b.y)};
+}
+
+Rect outward_pixels(Rect r, double sx, double sy) {
+    const double left = std::floor(r.x * sx), top = std::floor(r.y * sy);
+    return {left, top, std::ceil((r.x + r.w) * sx) - left, std::ceil((r.y + r.h) * sy) - top};
 }
 
 void rectangle(cairo_t* cr, Rect rect) { cairo_rectangle(cr, rect.x, rect.y, rect.w, rect.h); }
@@ -83,11 +93,11 @@ std::string fit_feedback(cairo_t* cr, std::string text, double width) {
     return first == starts.end() ? prefix : prefix + text.substr(*first);
 }
 
-enum class Tool { arrow, box, pen, redact, move, undo, copy, save };
-constexpr std::array tools{Tool::arrow, Tool::box, Tool::pen, Tool::redact, Tool::move,
+enum class Tool { arrow, box, pen, redact, zoom, palette, move, undo, copy, save };
+constexpr std::array tools{Tool::arrow, Tool::box, Tool::pen, Tool::redact, Tool::zoom, Tool::palette, Tool::move,
                            Tool::undo, Tool::copy, Tool::save};
-constexpr std::array names{"Arrow", "Box", "Pen", "Redact", "Move", "Undo", "Copy", "Save"};
-constexpr std::array<double, tools.size()> widths{55, 47, 47, 66, 55, 54, 59, 59};
+constexpr std::array names{"Arrow", "Box", "Pen", "Redact", "Zoom", "Color", "Move", "Undo", "Copy", "Save"};
+constexpr std::array<double, tools.size()> widths{55, 47, 47, 66, 55, 55, 55, 54, 59, 59};
 constexpr double bar_width = [] {
     double total = 12;
     for (auto width : widths) total += width;
@@ -95,6 +105,17 @@ constexpr double bar_width = [] {
 }();
 constexpr double bar_height = 54;
 constexpr Color ink{0.95, 0.96, 0.99};
+constexpr double swatch_size = 28;
+constexpr double palette_padding = 6;
+
+constexpr Color rgb(unsigned hex) {
+    return {((hex >> 16) & 255) / 255.0, ((hex >> 8) & 255) / 255.0, (hex & 255) / 255.0};
+}
+
+constexpr std::array swatch_colors{
+    rgb(0xff626c), rgb(0xffa04c), rgb(0xffdc5c), rgb(0x6bdb79),
+    rgb(0x70a9ff), rgb(0xc594ff), rgb(0xffffff),
+};
 constexpr double minimum_region = 2;
 constexpr double edge_hit_area = 6;
 
@@ -158,8 +179,10 @@ uint32_t resize_cursor(Edges edges) {
 void line(cairo_t* cr, Point p) { cairo_line_to(cr, p.x, p.y); }
 void move(cairo_t* cr, Point p) { cairo_move_to(cr, p.x, p.y); }
 
-void draw_icon(cairo_t* cr, Tool tool, double x, double y) {
+void draw_icon(cairo_t* cr, Tool tool, double x, double y, Color annotation_color) {
     cairo_save(cr);
+    // Text labels leave a current point that cairo_arc would otherwise connect to.
+    cairo_new_path(cr);
     cairo_translate(cr, x, y);
     cairo_set_line_width(cr, 1.65);
     cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
@@ -178,6 +201,19 @@ void draw_icon(cairo_t* cr, Tool tool, double x, double y) {
         case Tool::redact:
             rounded(cr, {2, 4, 14, 10}, 2);
             cairo_fill(cr);
+            break;
+        case Tool::zoom:
+            cairo_arc(cr, 7.5, 7.5, 5, 0, 2 * std::numbers::pi);
+            move(cr, {11, 11}); line(cr, {16, 16});
+            move(cr, {5, 7.5}); line(cr, {10, 7.5});
+            move(cr, {7.5, 5}); line(cr, {7.5, 10});
+            break;
+        case Tool::palette:
+            rounded(cr, {2, 2, 14, 14}, 4);
+            color(cr, annotation_color);
+            cairo_fill_preserve(cr);
+            color(cr, ink, .6);
+            cairo_set_line_width(cr, 1);
             break;
         case Tool::move:
             move(cr, {2, 9}); line(cr, {16, 9});
@@ -210,16 +246,51 @@ void draw_icon(cairo_t* cr, Tool tool, double x, double y) {
 
 struct Mark {
     Tool tool;
+    Color color;
     std::vector<Point> points;
 };
 
-void draw_mark(cairo_t* cr, const Mark& mark, Color accent) {
+struct Callout {
+    // Both rectangles are in native screenshot pixels.
+    Rect detail, inset;
+    Color color;
+};
+
+constexpr int zoom_factor = 2;
+
+Point center(Rect r) { return {r.x + r.w / 2, r.y + r.h / 2}; }
+
+std::optional<Callout> place_callout(Rect detail, Rect crop, Point pointer, Color color) {
+    const double w = detail.w * zoom_factor, h = detail.h * zoom_factor;
+    const Point desired{std::round(pointer.x - w / 2), std::round(pointer.y - h / 2)};
+    // A non-overlapping inset must fit entirely on at least one side of the detail.
+    const std::array spaces{
+        Rect{crop.x, crop.y, detail.x - crop.x, crop.h},
+        Rect{detail.x + detail.w, crop.y, crop.x + crop.w - detail.x - detail.w, crop.h},
+        Rect{crop.x, crop.y, crop.w, detail.y - crop.y},
+        Rect{crop.x, detail.y + detail.h, crop.w, crop.y + crop.h - detail.y - detail.h},
+    };
+    std::optional<Callout> best;
+    double best_distance{};
+    for (const auto space : spaces) {
+        if (space.w < w || space.h < h) continue;
+        const Point pos = Rect{space.x, space.y, space.w - w, space.h - h}.constrain(desired);
+        const double distance = std::hypot(pos.x - desired.x, pos.y - desired.y);
+        if (!best || distance < best_distance) {
+            best = Callout{detail, {pos.x, pos.y, w, h}, color};
+            best_distance = distance;
+        }
+    }
+    return best;
+}
+
+void draw_mark(cairo_t* cr, const Mark& mark) {
     const auto a = mark.points.front(), b = mark.points.back();
     cairo_save(cr);
     cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
     cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
     cairo_set_line_width(cr, 3.0);
-    color(cr, accent);
+    color(cr, mark.color);
     switch (mark.tool) {
         case Tool::arrow: {
             const double length = std::hypot(b.x - a.x, b.y - a.y);
@@ -232,22 +303,21 @@ void draw_mark(cairo_t* cr, const Mark& mark, Color accent) {
             line(cr, {b.x - head * std::cos(angle + .55), b.y - head * std::sin(angle + .55)});
             break;
         }
-        case Tool::box: rectangle(cr, bounds(a, b)); break;
+        case Tool::box:
+        case Tool::zoom: rectangle(cr, bounds(a, b)); break;
         case Tool::pen:
             move(cr, a);
             for (auto point : mark.points) line(cr, point);
             break;
         case Tool::redact: {
             // Round outward in device pixels so no covered edge keeps source data.
-            auto r = bounds(a, b);
-            double x = r.x, y = r.y, right = r.x + r.w, bottom = r.y + r.h;
-            cairo_user_to_device(cr, &x, &y);
-            cairo_user_to_device(cr, &right, &bottom);
+            cairo_matrix_t matrix;
+            cairo_get_matrix(cr, &matrix);
             cairo_identity_matrix(cr);
+            cairo_translate(cr, matrix.x0, matrix.y0);
             cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
             cairo_set_source_rgb(cr, 0, 0, 0);
-            rectangle(cr, {std::floor(x), std::floor(y),
-                           std::ceil(right) - std::floor(x), std::ceil(bottom) - std::floor(y)});
+            rectangle(cr, outward_pixels(bounds(a, b), matrix.xx, matrix.yy));
             cairo_fill(cr);
             break;
         }
@@ -288,8 +358,11 @@ private:
     std::optional<Rect> selection;
     std::optional<SelectionDrag> drag;
     Tool tool{Tool::arrow};
-    std::vector<Mark> marks;
+    bool palette_open{};
+    size_t selected_color{};
+    std::vector<std::variant<Mark, Callout>> edits;
     std::optional<Mark> pending;
+    std::optional<Rect> zoom_detail;
     std::optional<ExportAction> requested_export;
     ExportFeedback feedback;
     bool exported{};
@@ -305,12 +378,21 @@ private:
     Rect toolbar() const;
     double toolbar_scale() const;
     Rect button(size_t index) const;
+    Rect palette() const;
+    Rect swatch(size_t index) const;
+    Color annotation_color(size_t index) const;
+    void draw_palette(cairo_t* cr);
     std::optional<Tool> hovered() const;
     void update_cursor();
     void set_pointer(Point p);
     void press(bool down);
     void activate(Tool selected);
     void key(uint32_t key);
+    Rect pixel_bounds(Rect r) const;
+    std::optional<Callout> zoom_preview() const;
+    void draw_callout(cairo_t* cr, cairo_surface_t* background, Rect crop, const Callout& callout);
+    void draw_edits(cairo_t* cr, cairo_surface_t* background, Rect region, bool preview);
+    void draw_zoom_hint(cairo_t* cr);
     void redraw();
     std::optional<Rect> feedback_panel() const;
     void draw_feedback(cairo_t* cr);
@@ -360,6 +442,30 @@ std::optional<Tool> Overlay::hovered() const {
     return {};
 }
 
+Rect Overlay::palette() const {
+    const auto bar = toolbar();
+    const auto anchor = button(static_cast<size_t>(Tool::palette));
+    const double scale = toolbar_scale();
+    const double w = ((swatch_colors.size() + 1) * swatch_size + 2 * palette_padding) * scale;
+    const double h = (swatch_size + 2 * palette_padding) * scale;
+    const double x = std::clamp(center(anchor).x - w / 2, 8.0, std::max(8.0, width - w - 8));
+    const double below = bar.y + bar.h + 5;
+    const double y = below + h <= height - 8 ? below : bar.y - h - 5;
+    return {x, std::clamp(y, 8.0, std::max(8.0, height - h - 8)), w, h};
+}
+
+Rect Overlay::swatch(size_t index) const {
+    const auto panel = palette();
+    const auto scale = toolbar_scale();
+    const auto size = swatch_size * scale;
+    return {panel.x + (palette_padding * scale) + index * size,
+            panel.y + palette_padding * scale, size, size};
+}
+
+Color Overlay::annotation_color(size_t index) const {
+    return index == 0 ? accent : swatch_colors[index - 1];
+}
+
 void Overlay::update_cursor() {
     if (!cursor || !cursor_serial) return;
     uint32_t shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR;
@@ -367,9 +473,9 @@ void Overlay::update_cursor() {
         if (drag->kind == DragKind::move) shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING;
         if (drag->kind == DragKind::resize) shape = resize_cursor(drag->edges);
     } else if (selection && !pending) {
-        if (hovered()) {
+        if (hovered() || (palette_open && palette().contains(mouse))) {
             shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER;
-        } else if (const auto edges = resize_edges(*selection, mouse); edges) {
+        } else if (const auto edges = resize_edges(*selection, mouse); !zoom_detail && edges) {
             shape = resize_cursor(edges);
         } else if (tool == Tool::move && selection->contains(mouse)) {
             shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRAB;
@@ -397,26 +503,48 @@ void Overlay::set_pointer(Point p) {
 void Overlay::press(bool down) {
     if (done || exported || requested_export) return;
     if (down) {
+        if (palette_open && palette().contains(mouse)) {
+            for (size_t i = 0; i <= swatch_colors.size(); ++i) {
+                if (swatch(i).contains(mouse)) {
+                    selected_color = i;
+                    palette_open = false;
+                    break;
+                }
+            }
+            update_cursor();
+            dirty = true;
+            return;
+        }
+        const auto hit = hovered();
+        if (hit != Tool::palette) palette_open = false;
         if (!selection) {
             drag = SelectionDrag{DragKind::select, mouse};
-        } else if (auto hit = hovered()) {
+        } else if (hit) {
             activate(*hit);
         } else if (const auto panel = feedback_panel(); !toolbar().contains(mouse) &&
                    (!panel || !panel->contains(mouse))) {
-            if (const auto edges = resize_edges(*selection, mouse); edges) {
+            if (zoom_detail) {
+                if (const auto callout = zoom_preview(); selection->contains(mouse) && callout) {
+                    edits.emplace_back(*callout);
+                    zoom_detail.reset();
+                } else if (!callout && selection->contains(mouse)) {
+                    zoom_detail.reset();
+                    pending = Mark{Tool::zoom, annotation_color(selected_color), {mouse, mouse}};
+                }
+            } else if (const auto edges = resize_edges(*selection, mouse); edges) {
                 drag = SelectionDrag{DragKind::resize, mouse, *selection, edges};
             } else if (!selection->contains(mouse)) {
                 drag = SelectionDrag{DragKind::select, mouse};
             } else if (tool == Tool::move) {
                 drag = SelectionDrag{DragKind::move, mouse, *selection};
             } else {
-                pending = Mark{tool, {mouse, mouse}};
+                pending = Mark{tool, annotation_color(selected_color), {mouse, mouse}};
             }
         }
     } else if (drag) {
         const auto rect = drag->region(mouse, width, height);
         if (rect.w >= minimum_region && rect.h >= minimum_region) {
-            if (drag->kind == DragKind::select) marks.clear();
+            if (drag->kind == DragKind::select) edits.clear();
             selection = rect;
             if (!edit) requested_export = ExportAction::default_destination;
         }
@@ -425,9 +553,13 @@ void Overlay::press(bool down) {
         set_pointer(mouse);
         const auto a = pending->points.front(), b = pending->points.back();
         const auto size = bounds(a, b);
-        const bool area_tool = tool == Tool::box || tool == Tool::redact;
-        if (area_tool ? (size.w >= 1 && size.h >= 1) : (size.w + size.h >= 1 || pending->points.size() > 2))
-            marks.push_back(std::move(*pending));
+        const bool area = size.w >= 1 && size.h >= 1;
+        if (pending->tool == Tool::zoom) {
+            if (area) zoom_detail = pixel_bounds(size);
+        } else if ((pending->tool == Tool::box || pending->tool == Tool::redact)
+                       ? area : (size.w + size.h >= 1 || pending->points.size() > 2)) {
+            edits.emplace_back(std::move(*pending));
+        }
         pending.reset();
     }
     update_cursor();
@@ -435,11 +567,21 @@ void Overlay::press(bool down) {
 }
 
 void Overlay::activate(Tool selected) {
+    palette_open = selected == Tool::palette && !palette_open;
+    if (selected == Tool::palette) {
+        update_cursor();
+        dirty = true;
+        return;
+    }
     if (selected == Tool::copy || selected == Tool::save) {
         requested_export = selected == Tool::copy ? ExportAction::copy : ExportAction::save;
     } else if (selected == Tool::undo) {
-        if (!marks.empty()) marks.pop_back();
+        if (!edits.empty()) edits.pop_back();
     } else {
+        if (tool != selected) {
+            zoom_detail.reset();
+            if (pending && pending->tool == Tool::zoom) pending.reset();
+        }
         tool = selected;
     }
     update_cursor();
@@ -450,18 +592,36 @@ void Overlay::key(uint32_t code) {
     if (!keys) return;
     const auto symbol = xkb_state_key_get_one_sym(keys, code + 8);
     const bool ctrl = xkb_state_mod_name_is_active(keys, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
-    if (symbol == XKB_KEY_Escape) done = true;
-    if (!selection || done || exported || requested_export || drag || pending) return;
+    const bool drawing_zoom = pending && pending->tool == Tool::zoom;
+    if (symbol == XKB_KEY_Escape) {
+        if (palette_open) {
+            palette_open = false;
+            update_cursor();
+            dirty = true;
+        } else if (zoom_detail || drawing_zoom) {
+            zoom_detail.reset();
+            pending.reset();
+            update_cursor();
+            dirty = true;
+        } else {
+            done = true;
+        }
+        return;
+    }
+    if (!selection || done || exported || requested_export || drag || (pending && !drawing_zoom)) return;
     if (symbol == XKB_KEY_Return || symbol == XKB_KEY_KP_Enter)
         requested_export = ExportAction::default_destination;
     if (ctrl && symbol == XKB_KEY_c) activate(Tool::copy);
     if (ctrl && symbol == XKB_KEY_s) activate(Tool::save);
     if (ctrl && symbol == XKB_KEY_z) activate(Tool::undo);
-    if (!ctrl && symbol >= XKB_KEY_1 && symbol <= XKB_KEY_4) activate(tools[symbol - XKB_KEY_1]);
+    if (!ctrl && symbol >= XKB_KEY_1 && symbol <= XKB_KEY_5) activate(tools[symbol - XKB_KEY_1]);
     if (!ctrl && symbol == XKB_KEY_m) activate(Tool::move);
     if (!ctrl && symbol == XKB_KEY_r) {
+        palette_open = false;
         selection.reset();
-        marks.clear();
+        edits.clear();
+        zoom_detail.reset();
+        pending.reset();
         feedback = {};
         update_cursor();
         dirty = true;
@@ -475,6 +635,9 @@ void Overlay::finish_export() {
         auto image = render_selection();
         feedback = export_image(image, action);
         exported = true;
+        palette_open = false;
+        zoom_detail.reset();
+        pending.reset();
         if (!edit || feedback.title.empty()) {
             done = true;
         } else {
@@ -528,6 +691,126 @@ void Overlay::draw_feedback(cairo_t* cr) {
     cairo_restore(cr);
 }
 
+Rect Overlay::pixel_bounds(Rect r) const {
+    auto pixels = outward_pixels(r, double(source.width) / width, double(source.height) / height);
+    pixels.w = std::min(pixels.w, source.width - pixels.x);
+    pixels.h = std::min(pixels.h, source.height - pixels.y);
+    return pixels;
+}
+
+std::optional<Callout> Overlay::zoom_preview() const {
+    if (!zoom_detail) return {};
+    const Point pointer{mouse.x * source.width / width, mouse.y * source.height / height};
+    return place_callout(*zoom_detail, pixel_bounds(*selection), pointer, annotation_color(selected_color));
+}
+
+void Overlay::draw_callout(cairo_t* cr, cairo_surface_t* background, Rect crop, const Callout& callout) {
+    const auto& [detail, inset, outline] = callout;
+    if (!crop.encloses(detail) || !crop.encloses(inset)) return;
+
+    cairo_save(cr);
+    rectangle(cr, inset);
+    cairo_clip(cr);
+    cairo_translate(cr, inset.x, inset.y);
+    cairo_scale(cr, zoom_factor, zoom_factor);
+    cairo_translate(cr, -detail.x, -detail.y);
+    cairo_set_source_surface(cr, background, 0, 0);
+    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
+    cairo_paint(cr);
+    // Use the original pixels with every committed redaction, including later edits.
+    cairo_set_source_rgb(cr, 0, 0, 0);
+    for (const auto& edit : edits) {
+        const auto* mark = std::get_if<Mark>(&edit);
+        if (mark && mark->tool == Tool::redact)
+            rectangle(cr, pixel_bounds(bounds(mark->points.front(), mark->points.back())));
+    }
+    cairo_fill(cr);
+    cairo_restore(cr);
+
+    cairo_save(cr);
+    // Keep the outlines and connector off the source and the doubled pixels.
+    cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+    rectangle(cr, crop);
+    rectangle(cr, detail);
+    rectangle(cr, inset);
+    cairo_clip(cr);
+    color(cr, outline);
+    cairo_set_line_width(cr, 2);
+    move(cr, center(detail));
+    line(cr, center(inset));
+    cairo_stroke(cr);
+    cairo_set_line_width(cr, 4);
+    rectangle(cr, detail);
+    rectangle(cr, inset);
+    cairo_stroke(cr);
+    cairo_restore(cr);
+}
+
+void Overlay::draw_edits(cairo_t* cr, cairo_surface_t* background, Rect region, bool preview) {
+    const auto crop = pixel_bounds(region);
+    cairo_save(cr);
+    cairo_matrix_t matrix;
+    cairo_get_matrix(cr, &matrix);
+    cairo_identity_matrix(cr);
+    cairo_translate(cr, matrix.x0, matrix.y0);
+    for (const auto& edit : edits)
+        if (const auto* callout = std::get_if<Callout>(&edit))
+            draw_callout(cr, background, crop, *callout);
+    if (preview)
+        if (const auto callout = zoom_preview())
+            draw_callout(cr, background, crop, *callout);
+    cairo_restore(cr);
+    for (const auto& edit : edits)
+        if (const auto* mark = std::get_if<Mark>(&edit)) draw_mark(cr, *mark);
+}
+
+void Overlay::draw_palette(cairo_t* cr) {
+    const auto panel = palette();
+    const auto scale = toolbar_scale();
+    cairo_save(cr);
+    rounded(cr, panel, 10 * scale);
+    color(cr, {.085, .10, .14});
+    cairo_fill_preserve(cr);
+    color(cr, {.28, .31, .38});
+    cairo_set_line_width(cr, scale);
+    cairo_stroke(cr);
+    for (size_t i = 0; i <= swatch_colors.size(); ++i) {
+        const auto r = swatch(i);
+        const auto p = center(r);
+        cairo_new_sub_path(cr);
+        cairo_arc(cr, p.x, p.y, 9 * scale, 0, 2 * std::numbers::pi);
+        color(cr, annotation_color(i));
+        cairo_fill(cr);
+        if (i == selected_color || r.contains(mouse)) {
+            cairo_arc(cr, p.x, p.y, 12 * scale, 0, 2 * std::numbers::pi);
+            color(cr, ink, i == selected_color ? 1 : .55);
+            cairo_stroke(cr);
+        }
+    }
+    cairo_restore(cr);
+}
+
+void Overlay::draw_zoom_hint(cairo_t* cr) {
+    if (tool != Tool::zoom || exported || width < 160) return;
+    const char* hint = !zoom_detail ? "Drag around a detail"
+                     : zoom_preview() ? "Click to place the 2× inset"
+                                      : "Drag a smaller detail";
+    cairo_save(cr);
+    cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, 12);
+    cairo_text_extents_t extents;
+    cairo_text_extents(cr, hint, &extents);
+    const double w = extents.x_advance + 24;
+    const double x = (width - w) / 2;
+    const double y = selection->y < 48 && selection->y + selection->h < height - 48 ? height - 40 : 10;
+    rounded(cr, {x, y, w, 30}, 10);
+    color(cr, {.085, .10, .14}, .98);
+    cairo_fill(cr);
+    color(cr, ink);
+    label(cr, {x + 12, y + 19}, hint, 12, true);
+    cairo_restore(cr);
+}
+
 void Overlay::redraw() {
     if (!dirty || !configured || frame) return;
     auto slot = std::find_if(buffers.begin(), buffers.end(), [](const Slot& s) { return !s.busy; });
@@ -558,8 +841,8 @@ void Overlay::redraw() {
         rectangle(cr, *region);
         cairo_clip(cr);
         if (!drag || drag->kind != DragKind::select)
-            for (const auto& mark : marks) draw_mark(cr, mark, accent);
-        if (pending) draw_mark(cr, *pending, accent);
+            draw_edits(cr, background, *region, true);
+        if (pending) draw_mark(cr, *pending);
         cairo_restore(cr);
         rectangle(cr, *region);
         color(cr, {0.025, 0.034, 0.057}, .9);
@@ -609,14 +892,15 @@ void Overlay::redraw() {
             const auto selected = tools[i];
             auto r = button(i);
             r = {(r.x - bar.x) / scale, 6, r.w / scale, 42};
-            if (selected == tool || selected == hit || selected == Tool::copy) {
+            if (selected == tool || selected == hit || selected == Tool::copy ||
+                (selected == Tool::palette && palette_open)) {
                 rounded(cr, {r.x + 2, r.y, r.w - 4, r.h}, 9);
                 color(cr, selected == tool || selected == Tool::copy ? accent : ink, selected == hit ? .25 : .16);
                 cairo_fill(cr);
             }
             color(cr, selected == tool || selected == Tool::copy ? accent : ink,
-                  selected == Tool::undo && marks.empty() ? .38 : 1);
-            draw_icon(cr, selected, r.x + (r.w - 18) / 2, 10);
+                  selected == Tool::undo && edits.empty() ? .38 : 1);
+            draw_icon(cr, selected, r.x + (r.w - 18) / 2, 10, annotation_color(selected_color));
             cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
             cairo_set_font_size(cr, 10);
             cairo_text_extents_t extents;
@@ -624,7 +908,9 @@ void Overlay::redraw() {
             label(cr, {r.x + (r.w - extents.x_advance) / 2, 42}, names[i], 10, true);
         }
         cairo_restore(cr);
+        draw_zoom_hint(cr);
         draw_feedback(cr);
+        if (palette_open) draw_palette(cr);
     } else if (!region && width >= 300 && height >= 80) {
         const double x = (width - 252.0) / 2;
         rounded(cr, {x, 18, 252, 33}, 11);
@@ -653,21 +939,16 @@ void Overlay::redraw() {
 
 Image Overlay::render_selection() {
     const auto r = *selection;
-    const double sx = static_cast<double>(source.width) / width;
-    const double sy = static_cast<double>(source.height) / height;
-    const int x = std::clamp(static_cast<int>(std::floor(r.x * sx)), 0, source.width - 1);
-    const int y = std::clamp(static_cast<int>(std::floor(r.y * sy)), 0, source.height - 1);
-    const int right = std::clamp(static_cast<int>(std::ceil((r.x + r.w) * sx)), x + 1, source.width);
-    const int bottom = std::clamp(static_cast<int>(std::ceil((r.y + r.h) * sy)), y + 1, source.height);
-    Image image(right - x, bottom - y);
+    const auto crop = pixel_bounds(r);
+    Image image(crop.w, crop.h);
     auto* target = image.surface();
     auto* cr = cairo_create(target);
     auto* background = source.surface();
-    cairo_set_source_surface(cr, background, -x, -y);
+    cairo_set_source_surface(cr, background, -crop.x, -crop.y);
     cairo_paint(cr);
-    cairo_translate(cr, -x, -y);
-    cairo_scale(cr, sx, sy);
-    for (const auto& mark : marks) draw_mark(cr, mark, accent);
+    cairo_translate(cr, -crop.x, -crop.y);
+    cairo_scale(cr, double(source.width) / width, double(source.height) / height);
+    draw_edits(cr, background, r, false);
     cairo_destroy(cr);
     cairo_surface_destroy(background);
     cairo_surface_destroy(target);

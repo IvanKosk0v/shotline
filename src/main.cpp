@@ -57,7 +57,12 @@ Options:
   --edit           Keep the region toolbar open after selection.
 
 Region with no output flag opens the editor. Monitor with no output flag
-saves to the configured directory. Esc cancels with exit status 3.
+saves to the configured directory.
+
+In the region editor, choose Zoom (5), drag around a detail, then click
+inside the crop to place a 2× inset. Use Color to choose a swatch for new
+annotations. Esc closes the picker or discards an unfinished callout.
+Esc otherwise cancels the editor with exit status 3.
 )";
 
 std::string_view trim(std::string_view text) {

@@ -48,11 +48,13 @@ config handling. This check uses temporary directories and runs without a
 Wayland session.
 
 From a Wayland desktop, run `make check-hyprland` to test the region editor.
-Install Hyprland with Lua config support, Python 3, `swaybg`, `wtype`, and FFmpeg
+Install Hyprland with Lua config support, Python 3, `swaybg`, `wtype`, `wl-paste`, and FFmpeg
 in addition to the build dependencies. The check starts nested Hyprland with
-a virtual output, a private Wayland socket, and temporary files. It verifies
-exact crop dimensions, redacted pixels, and that a failed save preserves the
-region and redaction so you can retry.
+a virtual output, a private Wayland socket, and a synthetic desktop. It checks
+crop dimensions, exact 2× inset pixels, annotation colors, the Zoom icon,
+redaction, undo, draft cancellation, crop changes, save retry, stdout, and
+clipboard persistence. It also checks inset geometry on a rotated output at
+fractional scale.
 
 ## Hyprland Lua
 
@@ -67,20 +69,32 @@ hl.bind("SHIFT + Print", hl.dsp.exec_cmd("shotline monitor --copy"))
 
 Drag to select an area on one monitor. Drag the selection's edges or corners to resize it. Choose **Move** and drag inside the selection to reposition it. Drag from outside the selection to start a fresh one.
 
-Move and resize keep annotations anchored to the screenshot pixels they cover. A fresh selection clears the previous markup. The toolbar offers arrow, rectangle, freehand, solid redaction, undo, copy, and save.
+Move and resize keep annotations anchored to the screenshot pixels they cover. A fresh selection clears the previous markup. The toolbar offers arrow, rectangle, freehand, solid redaction, zoom, undo, copy, and save.
+
+Open **Color** and choose a swatch for your next arrow, rectangle, pen stroke,
+or Zoom callout. Existing annotations keep their colors. The first swatch
+uses the configured accent. Solid redaction stays black.
+
+Choose **Zoom** or press `5`, drag around a detail, then click inside the crop
+to place the 2× inset. The preview follows the pointer and snaps to a position
+that fits without covering the source. If the inset is too big, drag a smaller
+detail. Each placed callout can be undone in one step. Move or resize the crop
+to include both the detail and inset whenever you want the callout to appear.
+Redactions of the source appear in the inset even if added after placement.
 
 | Shortcut | Action |
 | --- | --- |
 | `1`–`4` | Arrow, rectangle, pen, redaction |
+| `5` | Zoom callout |
 | `M` | Move the selection by dragging inside it |
 | `Ctrl+Z` | Undo |
 | `R` | Start a new selection |
 | `Ctrl+C` | Copy |
 | `Ctrl+S` | Save |
 | `Enter` | Confirm the selected CLI destination, or save by default |
-| `Esc` | Cancel |
+| `Esc` | Close the color picker, discard the unfinished callout, or cancel the editor |
 
-A region command with an explicit output flag exports immediately after selection. Add `--edit` to keep the toolbar open and use Enter to confirm that destination. The toolbar's Copy and Save buttons always perform the named action. Saved and copied PNGs contain the cropped pixels and flattened markup. Solid redaction replaces the covered pixels.
+A region command with an explicit output flag exports immediately after selection. Add `--edit` to keep the toolbar open and use Enter to confirm that destination. The toolbar's Copy and Save buttons always perform the named action. PNG exports include the cropped pixels and committed markup. Solid redaction replaces the covered pixels.
 
 The editor shows the save location or confirms clipboard copy before closing. If export fails, the editor keeps the selection and annotations open so you can retry or choose another output. Quick captures with an explicit output flag exit with an error on failure.
 
@@ -93,7 +107,7 @@ save_dir = ~/Pictures/Screenshots
 accent = #61DEBD
 ```
 
-The directory controls automatic saves, and the accent controls the toolbar and markup color. An explicit `--output PATH` overrides the automatic location. Shotline preserves existing files. It prints the new path after a file save and emits only PNG bytes with `--stdout`. The default monitor is the first output advertised by Wayland. Pass `--monitor NAME` for a stable target in scripts.
+The directory controls automatic saves, and the accent sets the toolbar accent and initial annotation color. An explicit `--output PATH` overrides the automatic location. Shotline preserves existing files. It prints the new path after a file save and emits only PNG bytes with `--stdout`. The default monitor is the first output advertised by Wayland. Pass `--monitor NAME` for a stable target in scripts.
 
 Exit statuses are 0 for success, 1 for capture or output failure, 2 for invalid arguments, and 3 for UI cancellation.
 
