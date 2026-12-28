@@ -2,7 +2,9 @@
 
 Shotline is a Wayland-native screenshot utility for Hyprland. Press a hotkey to capture, resize, annotate, and share a region, or pipe a monitor capture from the terminal. Capture, editing, and clipboard transfer all run in one executable.
 
-[Watch the Alacritty demo (MP4)](docs/demo.mp4?raw=true)
+![Shotline selecting a region in Alacritty, choosing a color, adding a 2× Zoom callout to a Lua error, and saving the screenshot](docs/alacritty-demo.gif)
+
+[Download the Alacritty demo (MP4)](docs/demo.mp4?raw=true)
 
 ## Try the release
 
