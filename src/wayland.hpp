@@ -1,4 +1,6 @@
 #pragma once
+#include <poll.h>
+#include <span>
 
 #include <cairo.h>
 #include <wayland-client.h>
@@ -19,6 +21,7 @@ public:
     int width, height;
     std::vector<uint32_t> pixels;
     cairo_surface_t* surface();
+    std::vector<unsigned char> encode();
 };
 
 struct Output {
@@ -37,7 +40,9 @@ public:
 
     wl_display* connection{};
     wl_compositor* compositor{};
+    wl_subcompositor* subcompositor{};
     wl_shm* shm{};
+    wl_data_device_manager* data_manager{};
     wl_seat* seat{};
     zwlr_layer_shell_v1* layer{};
     wp_viewporter* viewporter{};
@@ -48,7 +53,7 @@ public:
     std::vector<std::unique_ptr<Output>> outputs;
 
     Output& output(const std::string& name);
-    bool dispatch_for(int timeout_ms);
+    bool dispatch_for(int timeout_ms, std::span<pollfd> events = {});
     void until(const bool& done, int timeout_ms = 4000);
 };
 
@@ -65,4 +70,5 @@ private:
 };
 
 Image capture_monitor(Display& display, Output& output);
+bool send_bytes(int fd, const std::vector<unsigned char>& bytes);
 void copy_png(const std::vector<unsigned char>& png, int parent_wayland_fd);

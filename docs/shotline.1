@@ -1,0 +1,149 @@
+.TH SHOTLINE 1 "2026-12-30" "Shotline 0.3.0" "User Commands"
+.SH NAME
+shotline \- capture and annotate screenshots on Wayland
+.SH SYNOPSIS
+.B shotline region
+.RB [ \-\-edit ]
+.RI [ options ]
+.br
+.B shotline monitor
+.RI [ options ]
+.br
+.B shotline monitors
+.br
+.B shotline
+.RB [ \-\-help | \-\-version ]
+.SH DESCRIPTION
+.B Shotline
+captures a monitor or a region within it as a PNG.
+The region editor can resize the crop, add arrows, boxes, freehand strokes,
+solid redactions, magnified callouts, numbered steps, and text labels.
+It can save or copy the result, or pin it above other windows for editing
+or dragging into another application.
+.PP
+Hyprland is the tested compositor. Capture requires Wayland image copy
+capture and an output image capture source. The editor uses layer shell
+and viewporter. Clipboard export requires Wayland data control. Pin
+dragging requires Wayland data device manager version 3.
+.SH COMMANDS
+.TP
+.B region
+Select a region on a monitor. With no destination flag, open the editor.
+With a destination flag, export after selection unless
+.B \-\-edit
+is also set.
+.TP
+.B monitor
+Capture the whole monitor. With no destination flag, save a PNG in the
+configured directory.
+.TP
+.B monitors
+Print connected monitor names, one per line.
+.SH OPTIONS
+The capture commands accept at most one of
+.BR \-\-output ,
+.BR \-\-copy ,
+and
+.BR \-\-stdout .
+.TP
+.BI \-\-config " PATH"
+Read the specified configuration file.
+.TP
+.BI \-\-monitor " NAME"
+Capture the named output. The default is the first advertised output.
+.TP
+.BI \-\-output " PATH"
+Save to a new file at the given path. An existing file is preserved.
+Print the saved path to standard output.
+.TP
+.B \-\-copy
+Copy the PNG to the Wayland clipboard. Shotline serves the PNG after the
+capture command exits until the clipboard selection changes or Wayland
+disconnects.
+.TP
+.B \-\-stdout
+Write only PNG bytes to standard output. Diagnostics go to standard error.
+.TP
+.B \-\-edit
+Keep the region editor open after selection. Enter uses the specified
+destination, or saves to a file by default. The Copy and Save buttons
+select their respective destinations directly.
+.TP
+.B \-\-help
+Print usage information.
+.TP
+.B \-\-version
+Print the version.
+.SH REGION EDITOR
+Drag to select a region and drag its edges to resize. Press
+.B 1
+through
+.B 7
+to select Arrow, Box, Pen, Redact, Zoom, Steps, or Text.
+Press
+.B M
+to move the selection,
+.B R
+to start over, or
+.B Ctrl+Z
+to undo. Use
+.B Ctrl+C
+to copy and
+.B Ctrl+S
+to save. Escape dismisses an active draft or picker first and otherwise
+cancels the editor. An export error keeps the crop and annotations open.
+.PP
+Choose Pin to keep the annotated image above other windows. Hover to
+reveal controls for moving, sharing, editing, resizing, and closing.
+Drag the image or upload arrow to share the full-resolution PNG. A
+confirmed successful drop closes the pin.
+.SH CONFIGURATION
+The optional config uses
+.I key=value
+lines. Blank lines and lines beginning with
+.B #
+are ignored.
+.TP
+.B save_dir
+Directory for automatic saves. The default is
+.IR ~/Pictures/Screenshots .
+Relative paths are resolved from the configuration file's directory.
+A leading
+.B ~/
+expands to the home directory. An explicit output path takes precedence.
+.TP
+.B accent
+Toolbar accent and default annotation color in
+.B #RRGGBB
+format.
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/shotline/config
+Default config path if
+.B XDG_CONFIG_HOME
+is absolute. Otherwise use
+.IR ~/.config/shotline/config .
+.TP
+.I /tmp/shotline-XXXXXX.png
+Private file created when a drop target requests a file URI.
+Shotline removes it about a minute after the drag ends.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+Configuration, capture, or output error.
+.TP
+.B 2
+Invalid command-line arguments.
+.TP
+.B 3
+Region selection cancelled.
+.SH EXAMPLES
+.EX
+shotline region
+shotline region \-\-edit \-\-output report.png
+shotline monitor \-\-copy
+shotline monitor \-\-monitor eDP-1 \-\-stdout > capture.png
+.EE

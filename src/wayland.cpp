@@ -44,6 +44,9 @@ void global(void* data, wl_registry* registry, uint32_t id, const char* interfac
     };
     const std::string_view type(interface);
     if (type == wl_compositor_interface.name) d.compositor = static_cast<wl_compositor*>(bind(wl_compositor_interface, 4));
+    if (type == wl_subcompositor_interface.name) d.subcompositor = static_cast<wl_subcompositor*>(bind(wl_subcompositor_interface, 1));
+    if (type == wl_data_device_manager_interface.name && version >= 3)
+        d.data_manager = static_cast<wl_data_device_manager*>(bind(wl_data_device_manager_interface, 3));
     if (type == wl_shm_interface.name) d.shm = static_cast<wl_shm*>(bind(wl_shm_interface, 1));
     if (type == wl_seat_interface.name && !d.seat) d.seat = static_cast<wl_seat*>(bind(wl_seat_interface, 4));
     if (type == zwlr_layer_shell_v1_interface.name) d.layer = static_cast<zwlr_layer_shell_v1*>(bind(zwlr_layer_shell_v1_interface, 1));
@@ -116,28 +119,6 @@ bool write_all(int fd, const unsigned char* data, size_t size) {
     return true;
 }
 
-void send_png(int fd, const std::vector<unsigned char>& png) {
-    const int flags = fcntl(fd, F_GETFL);
-    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return;
-    const auto deadline = Clock::now() + std::chrono::seconds(5);
-    size_t offset = 0;
-    while (offset < png.size()) {
-        const auto written = write(fd, png.data() + offset, png.size() - offset);
-        if (written > 0) {
-            offset += written;
-            continue;
-        }
-        if (written < 0 && errno == EINTR) continue;
-        if (written >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return;
-        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-        if (remaining <= 0) return;
-        pollfd event{fd, POLLOUT, 0};
-        const int status = poll(&event, 1, remaining);
-        if (status < 0 && errno == EINTR) continue;
-        if (status <= 0 || !(event.revents & POLLOUT)) return;
-    }
-}
-
 struct Clipboard {
     const std::vector<unsigned char>& png;
     bool finished{};
@@ -167,7 +148,7 @@ void serve_clipboard(const std::vector<unsigned char>& png, int ready) {
     static const ext_data_control_source_v1_listener source_events{
         .send = [](void* d, auto*, const char* type, int32_t fd) {
             auto& bytes = static_cast<Clipboard*>(d)->png;
-            if (std::string_view(type) == "image/png") send_png(fd, bytes);
+            if (std::string_view(type) == "image/png") send_bytes(fd, bytes);
             close(fd);
         },
         .cancelled = [](void* d, auto*) { static_cast<Clipboard*>(d)->finished = true; }
@@ -183,6 +164,44 @@ void serve_clipboard(const std::vector<unsigned char>& png, int ready) {
     while (!state.finished && wl_display_dispatch(display.connection) >= 0) {}
 }
 } // namespace
+
+bool send_bytes(int fd, const std::vector<unsigned char>& png) {
+    const int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return false;
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    size_t offset = 0;
+    while (offset < png.size()) {
+        const auto written = write(fd, png.data() + offset, png.size() - offset);
+        if (written > 0) {
+            offset += written;
+            continue;
+        }
+        if (written < 0 && errno == EINTR) continue;
+        if (written >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return false;
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        if (remaining <= 0) return false;
+        pollfd event{fd, POLLOUT, 0};
+        const int status = poll(&event, 1, remaining);
+        if (status < 0 && errno == EINTR) continue;
+        if (status <= 0 || !(event.revents & POLLOUT)) return false;
+    }
+    return true;
+}
+
+std::vector<unsigned char> Image::encode() {
+    std::vector<unsigned char> png;
+    auto* surface = this->surface();
+    const auto status = cairo_surface_write_to_png_stream(surface, [](void* data, const unsigned char* bytes,
+                                                                     unsigned size) -> cairo_status_t {
+        auto& output = *static_cast<std::vector<unsigned char>*>(data);
+        try { output.insert(output.end(), bytes, bytes + size); }
+        catch (...) { return CAIRO_STATUS_WRITE_ERROR; }
+        return CAIRO_STATUS_SUCCESS;
+    }, &png);
+    cairo_surface_destroy(surface);
+    if (status != CAIRO_STATUS_SUCCESS) throw std::runtime_error(cairo_status_to_string(status));
+    return png;
+}
 
 Image::Image(int w, int h) : width(w), height(h), pixels(static_cast<size_t>(w) * h) {}
 
@@ -214,14 +233,17 @@ Output& Display::output(const std::string& name) {
     throw std::runtime_error(name.empty() ? "no monitors found" : "monitor not found: " + name);
 }
 
-bool Display::dispatch_for(int timeout_ms) {
+bool Display::dispatch_for(int timeout_ms, std::span<pollfd> events) {
     const int pending = wl_display_dispatch_pending(connection);
     if (pending < 0) throw std::runtime_error("Wayland connection closed");
     const int flushed = wl_display_flush(connection);
     if (flushed < 0 && errno != EAGAIN) throw std::runtime_error("Wayland connection closed");
     if (pending > 0) return true;
     pollfd fd{wl_display_get_fd(connection), static_cast<short>(POLLIN | (flushed < 0 ? POLLOUT : 0)), 0};
-    const int ready = poll(&fd, 1, timeout_ms);
+    if (events.empty()) events = {&fd, 1};
+    else events.front() = fd;
+    const int ready = poll(events.data(), events.size(), timeout_ms);
+    fd.revents = events.front().revents;
     if (ready < 0 && errno == EINTR) return true;
     if (ready == 0) return false;
     if (ready < 0 || fd.revents & (POLLERR | POLLHUP | POLLNVAL) ||

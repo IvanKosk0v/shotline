@@ -211,11 +211,11 @@ def smoke(stack, root, parent, shotline, drag):
     def click(point):
         gesture(*point, *point)
 
-    def open_editor(name, *destination, region=crop):
+    def open_editor(name, *destination, region=crop, extra_env=None):
         park_pointer(logical)
         wait_for("desktop after the previous editor closed", background_ready, background)
         child = start(stack, [shotline, "region", *target, "--edit", *destination],
-                      env, root / f"{name}.log", stdout=subprocess.PIPE)
+                      env | (extra_env or {}), root / f"{name}.log", stdout=subprocess.PIPE)
 
         def ready():
             return b"namespace: shotline" in checked([*ctl, "layers"], env)
@@ -239,6 +239,11 @@ def smoke(stack, root, parent, shotline, drag):
         key("-k", "6")
         click((x + 144, y + 144))
 
+    def place_text(point, text="Route7m", *keys):
+        key("-k", "7")
+        click(point)
+        key(text, *keys, *enter)
+
     def stdout_crop(child, expected_size=(w, h)):
         key(*enter)
         png = finish(child)
@@ -258,6 +263,7 @@ def smoke(stack, root, parent, shotline, drag):
     key("-k", "4")
     gesture(x + 36, y + 36, x + 48, y + 48)
     place_step()
+    place_text((x + 80, y + 192))
     # Save while the Zoom tool is previewing another inset.
     key("-k", "5")
     gesture(x + 96, y + 24, x + 112, y + 40)
@@ -336,9 +342,15 @@ def smoke(stack, root, parent, shotline, drag):
     if stdout_crop(editor, (w + 16, h + 16)) != area(original, WIDTH, x - 16, y - 16, w + 16, h + 16):
         raise RuntimeError("a fresh crop retained an earlier callout or step")
 
+    editor = open_editor("without-label", "--stdout")
+    place()
+    place_step()
+    without_label = stdout_crop(editor)
+
     editor = open_editor("committed", "--stdout")
     place()
     place_step()
+    place_text((x + 80, y + 192))
     committed = stdout_crop(editor)
     expected = bytearray(committed)
     redact(expected, w, 36, 36, 12, 12)
@@ -349,6 +361,7 @@ def smoke(stack, root, parent, shotline, drag):
     editor = open_editor("copy", "--stdout")
     place()
     place_step()
+    place_text((x + 80, y + 192))
     key("-k", "5")
     gesture(x + 96, y + 24, x + 112, y + 40)
     key("-M", "ctrl", "-k", "c", "-m", "ctrl")
@@ -356,36 +369,225 @@ def smoke(stack, root, parent, shotline, drag):
         raise RuntimeError("editor Copy emitted stdout")
     clipboard = checked(["wl-paste", "--no-newline", "--type", "image/png"], env)
     if size(clipboard) != (w, h) or pixel_data(clipboard, env) != committed:
-        raise RuntimeError("clipboard paste differs from the committed callout")
+        raise RuntimeError("clipboard paste differs from the committed edits")
+
+    fail_pin = root / "fail-pin"
+    fault = shotline.with_name("test-pin-fault.so")
+    editor = open_editor("pin", "--stdout", extra_env={
+        "LD_PRELOAD": str(fault), "SHOTLINE_TEST_FAIL_PIN": str(fail_pin),
+    })
+    place()
+    place_step()
+    place_text((x + 80, y + 192))
+    key("-k", "4")
+    gesture(x + 36, y + 36, x + 48, y + 48)
+    click((775, 518))  # Pin.
+    park_pointer(logical)
+
+    def pinned_at(left, top):
+        layers = checked([*ctl, "layers"], env).splitlines()
+        if not any(b"namespace: shotline-pin" in layer for layer in layers):
+            return False
+        if any(layer.split(b", pid:")[0].endswith(b"namespace: shotline") for layer in layers):
+            return False
+        frame = pixel_data(capture(), env)
+        return (area(frame, WIDTH, left, top, w, h) == saved and
+                pixel(frame, WIDTH, 64, 100) == pixel(original, WIDTH, 64, 100))
+
+    def compact_pin(left, top, width, height):
+        frame = pixel_data(capture(), env)
+        right = left + width + 3
+        return (pixel(frame, WIDTH, right - 1, top + 8) == bytes.fromhex("474f61") and
+                pixel(frame, WIDTH, right, top + 8) == pixel(original, WIDTH, right, top + 8) and
+                pixel(frame, WIDTH, left + width // 2, top + height + 2) == bytes.fromhex("474f61") and
+                area(frame, WIDTH, left, top + height + 3, width, 2) ==
+                area(original, WIDTH, left, top + height + 3, width, 2) and
+                area(frame, WIDTH, left, top + height - 2, width, 2) !=
+                area(original, WIDTH, left, top + height - 2, width, 2))
+
+    wait_for("half-size pin", lambda: compact_pin(x, y, w // 2, h // 2), editor)
+    resting = pixel_data(capture(), env)
+    checked([drag, *map(str, (x + w // 4, y + 55, *logical))], env)
+    wait_for("hover controls over the image", lambda:
+             area(pixel_data(capture(), env), WIDTH, x + 5, y + 5, 54, 26) !=
+             area(resting, WIDTH, x + 5, y + 5, 54, 26), editor)
+    park_pointer(logical)
+    wait_for("hover controls hidden after leaving", lambda:
+             area(pixel_data(capture(), env), WIDTH, x, y, w // 2, h // 2) ==
+             area(resting, WIDTH, x, y, w // 2, h // 2), editor)
+
+    click((x + w // 2 - 46, y + 18))
+    park_pointer(logical)
+    wait_for("expanded pin pixels and editor dismissal", lambda: pinned_at(x, y), editor)
+    click((x + 18, y + 18))
+    click((x + 18, y + 18))
+    park_pointer(logical)
+    wait_for("double-click restore", lambda: compact_pin(x, y, w // 2, h // 2), editor)
+    click((x + w // 2 - 46, y + 18))
+    park_pointer(logical)
+    wait_for("re-expanded pin", lambda: pinned_at(x, y), editor)
+    gesture(x + 18, y + 18, x + 66, y + 46)
+    park_pointer(logical)
+    wait_for("pin moved by its move handle", lambda: pinned_at(x + 48, y + 28), editor)
+    pencil = (x + 48 + w - 74, y + 46)
+
+    def reopen(point):
+        click(point)
+        wait_for("reopened editor", lambda: any(
+            line.split(b", pid:")[0].endswith(b"namespace: shotline")
+            for line in checked([*ctl, "layers"], env).splitlines()), editor)
+
+    reopen(pencil)
+    key("-k", "7")
+    click((x + 96, y + 200))
+    key("draft", "-k", "Escape", "-k", "4")
+    gesture(x + 120, y + 36, x + 144, y + 56)
+    pin_button = (775, 518)
+
+    def fail_replacement(attempt):
+        fail_pin.touch()
+        click(pin_button)
+        wait_for("pin allocation failure", lambda:
+                 (root / "pin.log").read_bytes().count(b"cannot allocate shared memory") == attempt, editor)
+        layers = checked([*ctl, "layers"], env)
+        if fail_pin.exists() or layers.count(b"namespace: shotline-pin") != 1:
+            raise RuntimeError("failed replacement did not preserve exactly one pin")
+        if not any(layer.split(b", pid:")[0].endswith(b"namespace: shotline")
+                   for layer in layers.splitlines()):
+            raise RuntimeError("failed replacement closed the editor")
+
+    fail_replacement(1)
+    key("-k", "Escape")
+    park_pointer(logical)
+    wait_for("unchanged pin after cancelling", lambda: pinned_at(x + 48, y + 28), editor)
+    reopen(pencil)
+    undo = ["-M", "ctrl", "-k", "z", "-m", "ctrl"]
+    key(*undo)  # Remove redaction, including its reflection in Zoom.
+    key("-k", "7")
+    click((x + 96, y + 200))
+    key("-M", "ctrl", "-k", "a", "-m", "ctrl", "-k", "Delete", *enter)
+    fail_replacement(2)
+    click(pin_button)
+    park_pointer(logical)
+    wait_for("edited pin in the same position and size mode", lambda:
+             area(pixel_data(capture(), env), WIDTH, x + 48, y + 28, w, h) == without_label, editor)
+    reopen(pencil)
+    key(*undo)
+    gesture(x, y + 100, x + 8, y + 100)
+    if stdout_crop(editor, (w - 8, h)) != area(committed, w, 8, 0, w - 8, h):
+        raise RuntimeError("pin lost crop, editable markup or undo history")
+
+    def start_transfer(mode, origin, stdout=subprocess.PIPE):
+        receiver = start(stack, [drag.with_name("test-drop"), mode], env,
+                         root / "receiver.log", stdout=stdout)
+        wait_for("drop target", lambda: b"namespace: shotline-receiver" in
+                 checked([*ctl, "layers"], env), receiver)
+        checked([drag, "--drop", *map(str, (*origin, 880, 350, *logical))], env)
+        return receiver
+
+    def transfer(mode, origin):
+        return finish(start_transfer(mode, origin))
+
+    for mode in ("text/uri-list", "image/png"):
+        editor = open_editor("transfer", "--stdout")
+        place()
+        place_step()
+        place_text((x + 80, y + 192))
+        key("-k", "4")
+        gesture(x + 36, y + 36, x + 48, y + 48)
+        click((775, 518))
+        if mode == "text/uri-list":
+            # Release over bare desktop, then retry on rejecting and broken receivers.
+            checked([drag, "--drop", *map(str, (x + 40, y + 40, 880, 350, *logical))], env)
+            transfer("reject", (x + 40, y + 40))
+            transfer("fail", (x + 40, y + 40))
+            stall_log = root / "stalled-transfer.log"
+            with stall_log.open("wb") as log:
+                stalled = start_transfer("stall", (x + 40, y + 40), stdout=log)
+            wait_for("receiver holding a full pipe", lambda:
+                     b"waiting" in stall_log.read_bytes(), stalled)
+
+            # Some compositors hold the pointer grab until the source is
+            # destroyed. Verify recovery while the receiver is still connected.
+            started = time.monotonic()
+
+            def resize_after_stall():
+                click((x + w // 2 - 46, y + 18))
+                park_pointer(logical)
+                return pinned_at(x, y)
+
+            wait_for("responsive pin after an unconfirmed drop", resize_after_stall, editor)
+            if time.monotonic() - started >= 4 or stalled.poll() is not None:
+                raise RuntimeError("a stalled receiver blocked the pin controls")
+            click((x + w - 46, y + 18))
+            park_pointer(logical)
+            wait_for("compact pin after stalled transfer", lambda: compact_pin(x, y, w // 2, h // 2), editor)
+            stalled.terminate()
+            stalled.wait(timeout=TIMEOUT)
+
+        # Exercise both the screenshot and the toolbar's Share drag handle.
+        origin = (x + 46, y + 18) if mode == "image/png" else (x + 40, y + 40)
+        data = transfer(mode, origin)
+        if finish(editor):
+            raise RuntimeError("drop emitted stdout")
+        if mode == "text/uri-list":
+            if not data.startswith(b"file:///") or not data.endswith(b"\r\n"):
+                raise RuntimeError("invalid file drop")
+            temporary = Path(data[7:-2].decode())
+            if temporary.stat().st_mode & 0o077:
+                raise RuntimeError("temporary PNG is not private")
+            data = temporary.read_bytes()
+        if size(data) != (w, h) or pixel_data(data, env) != saved:
+            raise RuntimeError(f"wrong {mode} pixels")
+    if checked(["wl-paste", "--no-newline", "--type", "image/png"], env) != clipboard:
+        raise RuntimeError("Pin changed the clipboard")
+
+    editor = open_editor("pin-cap", "--stdout", region=(100, 90, 900, 550))
+    click((827, 586))
+    park_pointer(logical)
+    wait_for("pin capped at 35% of monitor width", lambda: compact_pin(100, 90, 344, 198), editor)
+    click((426, 108))
+    finish(editor)
+
+    editor = open_editor("pin-tall", "--stdout", region=(300, 70, 700, 670))
+    click((827, 706))
+    park_pointer(logical)
+    # The 262-pixel height limit includes the 3-pixel frame on each edge.
+    wait_for("pin capped at 35% of monitor height", lambda: compact_pin(300, 70, 171, 256), editor)
+    click((453, 88))
+    finish(editor)
 
     # Check the gap between the Redact label and the Zoom lens before and during hover.
     editor = open_editor("colors", "--stdout")
 
     def toolbar_frame(hovered):
         pixels = pixel_data(capture(), env)
-        if (max(pixel(pixels, WIDTH, 158, 493)) < 50 and
-                (max(pixel(pixels, WIDTH, 406, 518)) > 75) == hovered):
+        if (max(pixel(pixels, WIDTH, 111, 493)) < 50 and
+                (max(pixel(pixels, WIDTH, 359, 518)) > 75) == hovered):
             return pixels
         return None
 
     plain = wait_for("unselected Zoom icon", lambda: toolbar_frame(False), editor)
-    checked([drag, "409", "530", *map(str, logical)], env)
+    checked([drag, "362", "530", *map(str, logical)], env)
     hovered = wait_for("hovered Zoom icon", lambda: toolbar_frame(True), editor)
-    if any(max(area(frame, WIDTH, 368, 513, 6, 12)) > 125 for frame in (plain, hovered)):
+    if any(max(area(frame, WIDTH, 321, 513, 6, 12)) > 125 for frame in (plain, hovered)):
         raise RuntimeError("the Zoom icon has a stray stroke outside its bounds")
 
-    color_button = (497, 518)
+    color_button = (498, 518)
     click(color_button)
     key("-k", "Escape")
     click(color_button)
-    click((427, 568))  # Red.
+    click((428, 568))  # Red.
     key("-k", "2")
     gesture(x + 32, y + 208, x + 96, y + 248)
     click(color_button)
-    click((539, 568))  # Blue.
+    click((540, 568))  # Blue.
     place()
     click(color_button)
-    click((483, 568))  # Yellow.
+    click((484, 568))  # Yellow.
+    click((775, 518))
+    wait_for("compact color pin", lambda: compact_pin(x, y, w // 2, h // 2), editor)
+    reopen((x + w // 2 - 74, y + 18))
     place_step()
     key("-k", "2")
     gesture(x + 104, y + 208, x + 160, y + 248)
@@ -431,7 +633,7 @@ def smoke(stack, root, parent, shotline, drag):
     place()
     key("-k", "4")
     gesture(x + 29, y + 29, x + 41, y + 41)
-    click((300, 518))  # Steps toolbar button.
+    click((257, 518))  # Steps toolbar button.
     click((x + 80, y + 192))
     click((x + 132, y + 192))
     rgb = stdout_crop(editor, (480, 360))
@@ -482,6 +684,78 @@ def smoke(stack, root, parent, shotline, drag):
     if step_pixels(fresh, 500, 185, 260) != first:
         raise RuntimeError("a fresh crop did not restart step numbering")
 
+    editor = open_editor("text", "--stdout", "--config", config, region=crop)
+    click((298, 518))  # Text toolbar button.
+    click((x + 80, y + 192))
+    key("Route7mé", "-k", "BackSpace", *enter)
+    text = stdout_crop(editor, (480, 360))
+    glyph = area(text, 480, 99, 238, 85, 22)
+    if not any(glyph[i:i + 3] == fill for i in range(0, len(glyph), 3)):
+        raise RuntimeError("selected text color missing from the exported label")
+
+    select_all = ["-M", "ctrl", "-k", "a", "-m", "ctrl"]
+    label = (x + 80, y + 192)
+    hit = (x + 96, y + 200)
+    editor = open_editor("text-edit", "--stdout", "--config", config, region=crop)
+    place_text(label, "original")
+    click(hit)
+    key(*select_all, "Réo ute7")
+    key("-k", "Home", "-k", "Right", "-k", "Delete", "-k", "Right", "-k", "BackSpace")
+    key("o", "-k", "Delete", "-k", "End", "mx")
+    key(*undo)
+    key("-k", "Left", "z")
+    click((438, 518))  # Undo typing.
+    key(*enter)
+    click(hit)
+    key(*select_all, "cancel", "-k", "Escape")
+    click(label)
+    key("-k", "Delete", *enter)
+    click(label)
+    key("R", *enter)
+    click(hit)
+    key(*select_all, "changed", *enter)
+    key(*undo)
+    click(hit)
+    key(*select_all, "-k", "Delete", *enter)
+    click((438, 518))  # Undo removal.
+    if stdout_crop(editor, (480, 360)) != text:
+        raise RuntimeError("editing, cancelling or undoing a label changed its expected pixels")
+
+    editor = open_editor("text-delete", "--stdout", region=crop)
+    place_text(label)
+    click(hit)
+    key(*select_all, "-k", "BackSpace", *enter)
+    if stdout_crop(editor, (480, 360)) != area(rotated_pixels, HEIGHT, 160, 240, 480, 360):
+        raise RuntimeError("clearing a label did not remove it")
+
+    editor = open_editor("text-move", "--stdout", "--config", config, region=crop)
+    place_text((x + 80, y + 192))
+    click((x + 80, y + 224))
+    key("cancel this", "-k", "Escape")
+    place_text((x + 80, y + 256), "undo this")
+    key(*undo)
+    key("-k", "m")
+    gesture(x + 200, y + 160, x + 216, y + 168)
+    gesture(x + 16, y + 160, x + 20, y + 160)
+    moved = stdout_crop(editor, (475, 360))
+    if area(moved, 475, 74, 228, 85, 22) != glyph:
+        raise RuntimeError("text or its native-pixel anchor changed after Backspace, crop move or resize")
+    if area(moved, 475, 74, 265, 100, 65) != area(rotated_pixels, HEIGHT, 259, 515, 100, 65):
+        raise RuntimeError("cancelled or undone text remained in the export")
+
+    editor = open_editor("text-fresh", "--stdout", region=crop)
+    place_text((x + 80, y + 192))
+    gesture(x - 16, y - 16, x + w, y + h)
+    if stdout_crop(editor, (500, 380)) != area(rotated_pixels, HEIGHT, 140, 220, 500, 380):
+        raise RuntimeError("a fresh crop retained a text label")
+
+
+    deadline = time.monotonic() + 65
+    while temporary.exists() and time.monotonic() < deadline:
+        time.sleep(.2)
+    if temporary.exists():
+        raise RuntimeError("temporary PNG did not expire")
+
 
 def main():
     for command in ("Hyprland", "hyprctl", "swaybg", "wtype", "ffmpeg", "wl-paste"):
@@ -507,8 +781,8 @@ def main():
                 if contents:
                     print(f"{log.name}:\n{contents}", file=sys.stderr)
             raise
-    print("Hyprland smoke check passed: editor actions, colors, step markers, Zoom pixels and icon, "
-          "redaction, save retry, stdout, clipboard, scaling, and rotation.")
+    print("Hyprland smoke check passed: editor actions, colors, steps, text, Zoom pixels and icon, "
+          "redaction, pinning, save retry, stdout, clipboard, scaling, and rotation.")
 
 
 if __name__ == "__main__":

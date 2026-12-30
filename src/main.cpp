@@ -63,8 +63,20 @@ In the region editor, choose Zoom (5), drag around a detail, then click
 inside the crop to place a 2× inset. Choose Steps (6) and click inside
 the crop to place numbered markers. Undo makes a removed number reusable,
 and a fresh selection starts at 1. Use Color for new annotations.
-Esc closes the picker or discards an unfinished callout.
-Esc otherwise cancels the editor with exit status 3.
+Choose Text (7) and click to add or edit a single-line label. Use Left,
+Right, Home, End, Backspace, Delete or Ctrl+A. Enter commits the change
+or removes an empty label. Esc cancels. Ctrl+Z or Undo reverses typing
+during editing and committed changes afterward.
+Choose Pin to close the editor and show the crop above other windows at
+half size, capped at 35% of each monitor dimension. Hover to reveal the
+controls. Drag the four-way arrow to move the pin. Click the square or
+double-click the move handle to resize it. Click × to dismiss it. Drag the
+upload arrow or the screenshot to share the full-resolution PNG.
+File drops use a private temporary PNG for about a minute. A confirmed
+drop closes the pin.
+Click the pencil to resume editing with undo history. Pin updates in place.
+Esc closes the picker or cancels a draft first. Otherwise Esc restores the
+previous pin or cancels the initial editor with exit status 3.
 )";
 
 std::string_view trim(std::string_view text) {
@@ -157,21 +169,6 @@ Config load_config(const fs::path& explicit_path) {
     return config;
 }
 
-std::vector<unsigned char> encode(Image& image) {
-    std::vector<unsigned char> png;
-    auto* surface = image.surface();
-    const auto status = cairo_surface_write_to_png_stream(surface, [](void* data, const unsigned char* bytes,
-                                                                     unsigned size) -> cairo_status_t {
-        auto& output = *static_cast<std::vector<unsigned char>*>(data);
-        try { output.insert(output.end(), bytes, bytes + size); }
-        catch (...) { return CAIRO_STATUS_WRITE_ERROR; }
-        return CAIRO_STATUS_SUCCESS;
-    }, &png);
-    cairo_surface_destroy(surface);
-    if (status != CAIRO_STATUS_SUCCESS) throw std::runtime_error(cairo_status_to_string(status));
-    return png;
-}
-
 void write_png(int fd, const std::vector<unsigned char>& png) {
     size_t offset = 0;
     while (offset < png.size()) {
@@ -221,7 +218,7 @@ ExportFeedback export_image(Image& image, ExportAction action, const Options& op
     auto destination = options.destination.value_or(Destination::file);
     if (action == ExportAction::copy) destination = Destination::clipboard;
     if (action == ExportAction::save) destination = Destination::file;
-    auto png = encode(image);
+    auto png = image.encode();
     switch (destination) {
         case Destination::clipboard:
             if (!display.clipboard || !display.seat)
@@ -248,7 +245,7 @@ ExportFeedback export_image(Image& image, ExportAction action, const Options& op
 int run(int argc, char** argv) {
     const auto options = parse(argc, argv);
     if (options.help) { std::cout << help; return 0; }
-    if (options.version) { std::cout << "shotline 0.2.0\n"; return 0; }
+    if (options.version) { std::cout << "shotline 0.3.0\n"; return 0; }
     if (options.list) {
         Display display;
         for (const auto& out : display.outputs)

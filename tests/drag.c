@@ -33,8 +33,13 @@ static int move(struct wl_display *display, struct zwlr_virtual_pointer_v1 *poin
 }
 
 int main(int argc, char **argv) {
+    const int drop = argc == 8 && !strcmp(argv[1], "--drop");
+    if (drop) {
+        ++argv;
+        --argc;
+    }
     if (argc != 5 && argc != 7) {
-        fputs("usage: drag X Y [X2 Y2] WIDTH HEIGHT\n", stderr);
+        fputs("usage: drag [--drop] X Y [X2 Y2] WIDTH HEIGHT\n", stderr);
         return 2;
     }
     struct wl_display *display = wl_display_connect(NULL);
@@ -55,6 +60,8 @@ int main(int argc, char **argv) {
             zwlr_virtual_pointer_v1_button(pointer, 1, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
             zwlr_virtual_pointer_v1_frame(pointer);
             if (wl_display_roundtrip(display) >= 0 &&
+                // Cross the threshold inside the pin before entering the receiver.
+                (!drop || move(display, pointer, atoi(argv[1]) + 10, atoi(argv[2]), width, height) >= 0) &&
                 move(display, pointer, atoi(argv[3]), atoi(argv[4]), width, height) >= 0) {
                 zwlr_virtual_pointer_v1_button(pointer, 2, BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED);
                 zwlr_virtual_pointer_v1_frame(pointer);

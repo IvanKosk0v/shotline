@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Shotline
+GenericName=Screenshot Tool
+Comment=Capture, annotate, and share screenshots
+Exec=shotline region
+TryExec=shotline
+Icon=io.github.ivankosk0v.Shotline
+Terminal=false
+Categories=Graphics;
+Keywords=Screenshot;Screen Capture;Annotation;Wayland;
+Actions=CopyMonitor;
+
+[Desktop Action CopyMonitor]
+Name=Copy Monitor Screenshot
+Exec=shotline monitor --copy

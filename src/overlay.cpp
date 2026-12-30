@@ -1,4 +1,6 @@
 #include "overlay.hpp"
+#include "pin.hpp"
+#include "toolbar-style.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -93,18 +95,19 @@ std::string fit_feedback(cairo_t* cr, std::string text, double width) {
     return first == starts.end() ? prefix : prefix + text.substr(*first);
 }
 
-enum class Tool { arrow, box, pen, redact, zoom, steps, palette, move, undo, copy, save };
+enum class Tool { arrow, box, pen, redact, zoom, steps, text, palette, move, undo, copy, save, pin };
 constexpr std::array tools{Tool::arrow, Tool::box, Tool::pen, Tool::redact, Tool::zoom, Tool::steps,
-                           Tool::palette, Tool::move, Tool::undo, Tool::copy, Tool::save};
-constexpr std::array names{"Arrow", "Box", "Pen", "Redact", "Zoom", "Steps", "Color", "Move", "Undo", "Copy", "Save"};
-constexpr std::array<double, tools.size()> widths{55, 47, 47, 66, 55, 54, 55, 55, 54, 59, 59};
+                           Tool::text, Tool::palette, Tool::move, Tool::undo, Tool::copy, Tool::save, Tool::pin};
+constexpr std::array names{"Arrow", "Box", "Pen", "Redact", "Zoom", "Steps", "Text",
+                           "Color", "Move", "Undo", "Copy", "Save", "Pin"};
+constexpr std::array<double, tools.size()> widths{55, 47, 47, 66, 55, 54, 48, 55, 55, 54, 59, 59, 46};
 constexpr double bar_width = [] {
     double total = 12;
     for (auto width : widths) total += width;
     return total;
 }();
-constexpr double bar_height = 54;
-constexpr Color ink{0.95, 0.96, 0.99};
+constexpr double bar_height = toolbar_style::height;
+using toolbar_style::ink;
 constexpr double swatch_size = 28;
 constexpr double palette_padding = 6;
 
@@ -216,6 +219,11 @@ void draw_icon(cairo_t* cr, Tool tool, double x, double y, Color annotation_colo
             move(cr, {9, 5}); line(cr, {16, 5});
             move(cr, {9, 13}); line(cr, {16, 13});
             break;
+        case Tool::text:
+            move(cr, {3, 4}); line(cr, {15, 4});
+            move(cr, {9, 4}); line(cr, {9, 15});
+            move(cr, {6, 15}); line(cr, {12, 15});
+            break;
         case Tool::palette:
             rounded(cr, {2, 2, 14, 14}, 4);
             color(cr, annotation_color);
@@ -247,6 +255,12 @@ void draw_icon(cairo_t* cr, Tool tool, double x, double y, Color annotation_colo
             move(cr, {5, 7}); line(cr, {9, 11}); line(cr, {13, 7});
             move(cr, {3, 12}); line(cr, {3, 16}); line(cr, {15, 16}); line(cr, {15, 12});
             break;
+        case Tool::pin:
+            move(cr, {6, 3}); line(cr, {12, 3}); line(cr, {12, 7});
+            line(cr, {15, 11}); line(cr, {3, 11}); line(cr, {6, 7});
+            cairo_close_path(cr);
+            move(cr, {9, 11}); line(cr, {9, 16});
+            break;
     }
     cairo_stroke(cr);
     cairo_restore(cr);
@@ -269,6 +283,100 @@ struct Step {
     Color color;
     size_t number;
 };
+
+struct TextLabel {
+    Point position;  // Native screenshot pixels.
+    Color color;
+    std::string text;
+};
+
+struct TextChange {
+    size_t start, inserted;
+    std::string removed;
+    size_t cursor{}; // UTF-8 byte offset
+    bool selected{};
+};
+
+struct TextDraft {
+    TextLabel label;
+    size_t index;
+    size_t cursor{};
+    bool selected{};
+    std::vector<TextChange> history{};
+
+    size_t previous() const {
+        if (!cursor) return 0;
+        size_t pos = cursor - 1;
+        while (pos && (label.text[pos] & 0xc0) == 0x80) --pos;
+        return pos;
+    }
+
+    size_t next() const {
+        if (cursor == label.text.size()) return cursor;
+        size_t pos = cursor + 1;
+        while (pos < label.text.size() && (label.text[pos] & 0xc0) == 0x80) ++pos;
+        return pos;
+    }
+
+    void replace(size_t begin, size_t end, std::string_view value) {
+        if (selected) {
+            begin = 0;
+            end = label.text.size();
+        }
+        if (begin == end && value.empty()) return;
+        history.push_back({begin, value.size(), label.text.substr(begin, end - begin), cursor, selected});
+        label.text.replace(begin, end - begin, value);
+        cursor = begin + value.size();
+        selected = false;
+    }
+};
+
+struct LabelChange {
+    size_t count, index;
+    TextLabel original;
+    bool removed;
+};
+
+void label_font(cairo_t* cr) {
+    cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, 16);
+}
+
+double advance(cairo_t* cr, const std::string& text) {
+    cairo_text_extents_t extents{};
+    cairo_text_extents(cr, text.c_str(), &extents);
+    return extents.x_advance;
+}
+
+void draw_text_label(cairo_t* cr, const TextLabel& text, const cairo_matrix_t& matrix,
+                     const TextDraft* draft = nullptr) {
+    cairo_save(cr);
+    cairo_identity_matrix(cr);
+    cairo_translate(cr, matrix.x0, matrix.y0);
+    const auto [x, y] = text.position;
+    label_font(cr);
+    if (draft && draft->selected) {
+        cairo_set_source_rgba(cr, .2, .5, 1, .65);
+        cairo_rectangle(cr, x, y, advance(cr, text.text) + 2, 20);
+        cairo_fill(cr);
+    }
+    cairo_new_path(cr);
+    cairo_move_to(cr, x + 1, y + 16);
+    cairo_text_path(cr, text.text.c_str());
+    const auto [r, g, b] = text.color;
+    color(cr, .2126 * r + .7152 * g + .0722 * b > .48 ? rgb(0x11151e) : rgb(0xffffff));
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_set_line_width(cr, 2.5);
+    cairo_stroke_preserve(cr);
+    color(cr, text.color);
+    cairo_fill(cr);
+    if (draft && !draft->selected) {
+        const double offset = advance(cr, text.text.substr(0, draft->cursor));
+        cairo_rectangle(cr, x + 2 + offset, y + 2, 2, 17);
+        cairo_fill(cr);
+    }
+    cairo_restore(cr);
+}
 
 void draw_step(cairo_t* cr, const Step& step, const cairo_matrix_t& matrix) {
     cairo_save(cr);
@@ -367,14 +475,30 @@ void draw_mark(cairo_t* cr, const Mark& mark) {
     cairo_restore(cr);
 }
 
-class Overlay {
+struct EditorState {
+    std::optional<Rect> selection;
+    std::optional<SelectionDrag> drag;
+    Tool tool{Tool::arrow};
+    bool palette_open{};
+    size_t selected_color{};
+    std::vector<std::variant<Mark, Callout, Step, TextLabel>> edits;
+    std::optional<Mark> pending;
+    std::optional<Rect> zoom_detail;
+    std::optional<TextDraft> text_draft;
+    // Appends undo by popping. Track only in-place changes between appends.
+    std::vector<LabelChange> changes;
+};
+
+class Overlay : private EditorState {
 public:
     Overlay(Display& display, Output& output, Image& source, bool edit, Color accent,
-            const ExportImage& export_image)
-        : display(display), output(output), source(source), edit(edit), accent(accent),
-          export_image(export_image) {}
+            const ExportImage& export_image, const EditorState& state, const Pin* previous)
+        : EditorState(state), display(display), output(output), source(source), edit(edit), accent(accent),
+          export_image(export_image), previous(previous) {}
     ~Overlay();
     bool run();
+    EditorState take_state() { return std::move(*this); }
+    std::unique_ptr<Pin> take_pin() { return std::move(pin); }
 
 private:
     Display& display;
@@ -383,6 +507,7 @@ private:
     bool edit;
     Color accent;
     const ExportImage& export_image;
+    const Pin* previous;
     wl_surface* surface{};
     zwlr_layer_surface_v1* layer{};
     wp_viewport* viewport{};
@@ -395,15 +520,9 @@ private:
     int width{}, height{};
     bool configured{}, done{}, dirty{true};
     Point mouse{};
-    std::optional<Rect> selection;
-    std::optional<SelectionDrag> drag;
-    Tool tool{Tool::arrow};
-    bool palette_open{};
-    size_t selected_color{};
-    std::vector<std::variant<Mark, Callout, Step>> edits;
-    std::optional<Mark> pending;
-    std::optional<Rect> zoom_detail;
     std::optional<ExportAction> requested_export;
+    bool requested_pin{};
+    std::unique_ptr<Pin> pin;
     ExportFeedback feedback;
     bool exported{};
     Clock::time_point feedback_until;
@@ -426,19 +545,22 @@ private:
     void update_cursor();
     void set_pointer(Point p);
     void add_step(Point point);
+    void place_point_annotation(Point point);
     void press(bool down);
     void activate(Tool selected);
     void key(uint32_t key);
+    void type_label(uint32_t code, xkb_keysym_t symbol, bool ctrl);
     Rect pixel_bounds(Rect r) const;
     Point pixel_point(Point point) const;
     std::optional<Callout> zoom_preview() const;
     void draw_callout(cairo_t* cr, cairo_surface_t* background, Rect crop, const Callout& callout);
     void draw_edits(cairo_t* cr, cairo_surface_t* background, Rect region, bool preview);
-    void draw_zoom_hint(cairo_t* cr);
+    void draw_tool_hint(cairo_t* cr);
     void redraw();
     std::optional<Rect> feedback_panel() const;
     void draw_feedback(cairo_t* cr);
     void finish_export();
+    void finish_pin();
     Image render_selection();
 };
 
@@ -521,6 +643,8 @@ void Overlay::update_cursor() {
             shape = resize_cursor(edges);
         } else if (tool == Tool::move && selection->contains(mouse)) {
             shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRAB;
+        } else if (tool == Tool::text && selection->contains(mouse)) {
+            shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT;
         }
     }
     wp_cursor_shape_device_v1_set_shape(cursor, cursor_serial, shape);
@@ -554,8 +678,44 @@ void Overlay::add_step(Point point) {
     edits.emplace_back(Step{position, annotation_color(selected_color), number});
 }
 
+void Overlay::place_point_annotation(Point point) {
+    if (tool == Tool::steps) {
+        add_step(point);
+        return;
+    }
+    const Point p = pixel_point(point);
+    text_draft = TextDraft{{p, annotation_color(selected_color), {}}, edits.size()};
+    auto* surface = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 1, 1);
+    auto* cr = cairo_create(surface);
+    label_font(cr);
+    for (size_t i = edits.size(); i-- > 0;) {
+        const auto* label = std::get_if<TextLabel>(&edits[i]);
+        if (!label) continue;
+        const auto [x, y] = label->position;
+        if (!Rect{x, y, advance(cr, label->text) + 3, 20}.contains(p)) continue;
+        auto& draft = *text_draft;
+        draft.label = *label;
+        draft.index = i;
+        double left = x + 1;
+        while (draft.cursor < label->text.size()) {
+            const size_t next = draft.next();
+            const double right = left + advance(cr, label->text.substr(draft.cursor, next - draft.cursor));
+            if (p.x < (left + right) / 2) break;
+            draft.cursor = next;
+            left = right;
+        }
+        break;
+    }
+    cairo_destroy(cr);
+    cairo_surface_destroy(surface);
+}
+
 void Overlay::press(bool down) {
-    if (done || exported || requested_export) return;
+    if (done || exported || requested_export || requested_pin) return;
+    if (text_draft) {
+        if (down && hovered() == Tool::undo) activate(Tool::undo);
+        return;
+    }
     if (down) {
         if (palette_open && palette().contains(mouse)) {
             for (size_t i = 0; i <= swatch_colors.size(); ++i) {
@@ -591,20 +751,24 @@ void Overlay::press(bool down) {
                 drag = SelectionDrag{DragKind::select, mouse};
             } else if (tool == Tool::move) {
                 drag = SelectionDrag{DragKind::move, mouse, *selection};
-            } else if (tool == Tool::steps) {
-                add_step(mouse);
+            } else if (tool == Tool::steps || tool == Tool::text) {
+                place_point_annotation(mouse);
             } else {
                 pending = Mark{tool, annotation_color(selected_color), {mouse, mouse}};
             }
         }
     } else if (drag) {
         const auto rect = drag->region(mouse, width, height);
-        // A click just inside an edge can place a step. Dragging still resizes it.
-        if (tool == Tool::steps && drag->kind == DragKind::resize && drag->original.contains(drag->anchor)
+        // A click just inside an edge can place a point annotation. Dragging still resizes.
+        if ((tool == Tool::steps || tool == Tool::text) && drag->kind == DragKind::resize
+            && drag->original.contains(drag->anchor)
             && std::hypot(mouse.x - drag->anchor.x, mouse.y - drag->anchor.y) < minimum_region) {
-            add_step(drag->anchor);
+            place_point_annotation(drag->anchor);
         } else if (rect.w >= minimum_region && rect.h >= minimum_region) {
-            if (drag->kind == DragKind::select) edits.clear();
+            if (drag->kind == DragKind::select) {
+                edits.clear();
+                changes.clear();
+            }
             selection = rect;
             if (!edit) requested_export = ExportAction::default_destination;
         }
@@ -635,8 +799,28 @@ void Overlay::activate(Tool selected) {
     }
     if (selected == Tool::copy || selected == Tool::save) {
         requested_export = selected == Tool::copy ? ExportAction::copy : ExportAction::save;
+    } else if (selected == Tool::pin) {
+        requested_pin = true;
     } else if (selected == Tool::undo) {
-        if (!edits.empty()) edits.pop_back();
+        if (text_draft) {
+            auto& draft = *text_draft;
+            if (!draft.history.empty()) {
+                auto& last = draft.history.back();
+                draft.label.text.replace(last.start, last.inserted, last.removed);
+                draft.cursor = last.cursor;
+                draft.selected = last.selected;
+                draft.history.pop_back();
+            }
+        } else if (!changes.empty() && changes.back().count == edits.size()) {
+            auto& change = changes.back();
+            if (change.removed)
+                edits.insert(edits.begin() + change.index, std::move(change.original));
+            else
+                edits[change.index] = std::move(change.original);
+            changes.pop_back();
+        } else if (!edits.empty()) {
+            edits.pop_back();
+        }
     } else {
         if (tool != selected) {
             zoom_detail.reset();
@@ -648,17 +832,69 @@ void Overlay::activate(Tool selected) {
     dirty = true;
 }
 
+void Overlay::type_label(uint32_t code, xkb_keysym_t symbol, bool ctrl) {
+    auto& draft = *text_draft;
+    auto& text = draft.label.text;
+    if (symbol == XKB_KEY_Escape) {
+        text_draft.reset();
+    } else if (symbol == XKB_KEY_Return || symbol == XKB_KEY_KP_Enter) {
+        const bool remove = text.find_first_not_of(' ') == std::string::npos;
+        if (draft.index == edits.size()) {
+            if (!remove) edits.emplace_back(std::move(draft.label));
+        } else {
+            auto& original = std::get<TextLabel>(edits[draft.index]);
+            if (original.text != text) {
+                changes.push_back({edits.size() - remove, draft.index, std::move(original), remove});
+                if (remove) edits.erase(edits.begin() + draft.index);
+                else edits[draft.index] = std::move(draft.label);
+            }
+        }
+        text_draft.reset();
+    } else if (ctrl && xkb_keysym_to_lower(symbol) == XKB_KEY_z) {
+        activate(Tool::undo);
+    } else if (ctrl && xkb_keysym_to_lower(symbol) == XKB_KEY_a) {
+        draft.selected = !text.empty();
+        draft.cursor = text.size();
+    } else if (symbol == XKB_KEY_Left || symbol == XKB_KEY_Home) {
+        draft.cursor = draft.selected || symbol == XKB_KEY_Home ? 0 : draft.previous();
+        draft.selected = false;
+    } else if (symbol == XKB_KEY_Right || symbol == XKB_KEY_End) {
+        draft.cursor = draft.selected || symbol == XKB_KEY_End ? text.size() : draft.next();
+        draft.selected = false;
+    } else if (symbol == XKB_KEY_BackSpace) {
+        draft.replace(draft.previous(), draft.cursor, {});
+    } else if (symbol == XKB_KEY_Delete) {
+        draft.replace(draft.cursor, draft.next(), {});
+    } else if (!ctrl) {
+        const auto character = xkb_state_key_get_utf32(keys, code);
+        if (character >= 0x20 && !(character >= 0x7f && character <= 0x9f)
+            && character != 0x2028 && character != 0x2029) {
+            char utf8[8]{};
+            const int length = xkb_state_key_get_utf8(keys, code, utf8, sizeof utf8);
+            if (length > 0 && length < static_cast<int>(sizeof utf8))
+                draft.replace(draft.cursor, draft.cursor, {utf8, size_t(length)});
+        }
+    }
+    dirty = true;
+}
+
 void Overlay::key(uint32_t code) {
-    if (!keys) return;
-    const auto symbol = xkb_state_key_get_one_sym(keys, code + 8);
+    if (!keys || done || requested_pin) return;
+    code += 8;
+    const auto symbol = xkb_state_key_get_one_sym(keys, code);
     const bool ctrl = xkb_state_mod_name_is_active(keys, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
+    if (text_draft) {
+        type_label(code, symbol, ctrl);
+        return;
+    }
     const bool drawing_zoom = pending && pending->tool == Tool::zoom;
     if (symbol == XKB_KEY_Escape) {
         if (palette_open) {
             palette_open = false;
             update_cursor();
             dirty = true;
-        } else if (zoom_detail || drawing_zoom) {
+        } else if (zoom_detail || pending || drag) {
+            drag.reset();
             zoom_detail.reset();
             pending.reset();
             update_cursor();
@@ -674,12 +910,13 @@ void Overlay::key(uint32_t code) {
     if (ctrl && symbol == XKB_KEY_c) activate(Tool::copy);
     if (ctrl && symbol == XKB_KEY_s) activate(Tool::save);
     if (ctrl && symbol == XKB_KEY_z) activate(Tool::undo);
-    if (!ctrl && symbol >= XKB_KEY_1 && symbol <= XKB_KEY_6) activate(tools[symbol - XKB_KEY_1]);
+    if (!ctrl && symbol >= XKB_KEY_1 && symbol <= XKB_KEY_7) activate(tools[symbol - XKB_KEY_1]);
     if (!ctrl && symbol == XKB_KEY_m) activate(Tool::move);
     if (!ctrl && symbol == XKB_KEY_r) {
         palette_open = false;
         selection.reset();
         edits.clear();
+        changes.clear();
         zoom_detail.reset();
         pending.reset();
         feedback = {};
@@ -709,6 +946,20 @@ void Overlay::finish_export() {
         feedback = {"Export failed", error.what()};
     }
     dirty = true;
+}
+
+void Overlay::finish_pin() {
+    try {
+        auto window = std::make_unique<Pin>(display, output);
+        window->open(render_selection(), double(source.width) / width, selection->x, selection->y, previous, accent);
+        pin = std::move(window);
+        exported = done = true;
+    } catch (const std::exception& error) {
+        std::cerr << "shotline: " << error.what() << '\n';
+        feedback = {"Pin failed", error.what()};
+        dirty = true;
+    }
+    requested_pin = false;
 }
 
 std::optional<Rect> Overlay::feedback_panel() const {
@@ -823,10 +1074,14 @@ void Overlay::draw_edits(cairo_t* cr, cairo_surface_t* background, Rect region, 
         if (const auto callout = zoom_preview())
             draw_callout(cr, background, crop, *callout);
     cairo_restore(cr);
-    for (const auto& edit : edits) {
+    for (size_t i = 0; i < edits.size(); ++i) {
+        if (preview && text_draft && i == text_draft->index) continue;
+        const auto& edit = edits[i];
         if (const auto* mark = std::get_if<Mark>(&edit)) draw_mark(cr, *mark);
         if (const auto* step = std::get_if<Step>(&edit)) draw_step(cr, *step, matrix);
+        if (const auto* text = std::get_if<TextLabel>(&edit)) draw_text_label(cr, *text, matrix);
     }
+    if (preview && text_draft) draw_text_label(cr, text_draft->label, matrix, &*text_draft);
 }
 
 void Overlay::draw_palette(cairo_t* cr) {
@@ -855,17 +1110,28 @@ void Overlay::draw_palette(cairo_t* cr) {
     cairo_restore(cr);
 }
 
-void Overlay::draw_zoom_hint(cairo_t* cr) {
-    if (tool != Tool::zoom || exported || width < 160) return;
-    const char* hint = !zoom_detail ? "Drag around a detail"
-                     : zoom_preview() ? "Click to place the 2× inset"
-                                      : "Drag a smaller detail";
+void Overlay::draw_tool_hint(cairo_t* cr) {
+    if (exported) return;
+    const char* hint;
+    if (tool == Tool::zoom) {
+        hint = !zoom_detail ? "Drag around a detail"
+             : zoom_preview() ? "Click to place the 2× inset"
+                              : "Drag a smaller detail";
+    } else if (tool == Tool::text) {
+        hint = text_draft ? "Enter to commit · Esc to discard" : "Click to add or edit a label";
+    } else {
+        return;
+    }
     cairo_save(cr);
     cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
     cairo_set_font_size(cr, 12);
     cairo_text_extents_t extents;
     cairo_text_extents(cr, hint, &extents);
     const double w = extents.x_advance + 24;
+    if (w + 16 > width) {
+        cairo_restore(cr);
+        return;
+    }
     const double x = (width - w) / 2;
     const double y = selection->y < 48 && selection->y + selection->h < height - 48 ? height - 40 : 10;
     rounded(cr, {x, y, w, 30}, 10);
@@ -945,12 +1211,12 @@ void Overlay::redraw() {
         cairo_translate(cr, bar.x, bar.y);
         cairo_scale(cr, scale, scale);
         color(cr, {0.01, .015, .026}, .44);
-        rounded(cr, {0, 4, bar_width, bar_height}, 14);
+        rounded(cr, {0, 4, bar_width, bar_height}, toolbar_style::radius);
         cairo_fill(cr);
-        color(cr, {.085, .10, .14});
-        rounded(cr, {0, 0, bar_width, bar_height}, 14);
+        color(cr, toolbar_style::background);
+        rounded(cr, {0, 0, bar_width, bar_height}, toolbar_style::radius);
         cairo_fill_preserve(cr);
-        color(cr, {.28, .31, .38}, .86);
+        color(cr, toolbar_style::border, .86);
         cairo_set_line_width(cr, 1);
         cairo_stroke(cr);
         for (size_t i = 0; i < tools.size(); ++i) {
@@ -959,21 +1225,17 @@ void Overlay::redraw() {
             r = {(r.x - bar.x) / scale, 6, r.w / scale, 42};
             if (selected == tool || selected == hit || selected == Tool::copy ||
                 (selected == Tool::palette && palette_open)) {
-                rounded(cr, {r.x + 2, r.y, r.w - 4, r.h}, 9);
-                color(cr, selected == tool || selected == Tool::copy ? accent : ink, selected == hit ? .25 : .16);
-                cairo_fill(cr);
+                toolbar_style::highlight(cr, r.x, r.w, selected == tool || selected == Tool::copy ? accent : ink,
+                                         selected == hit ? .25 : .16);
             }
+            const bool can_undo = text_draft ? !text_draft->history.empty() : !edits.empty() || !changes.empty();
             color(cr, selected == tool || selected == Tool::copy ? accent : ink,
-                  selected == Tool::undo && edits.empty() ? .38 : 1);
+                  selected == Tool::undo && !can_undo ? .38 : 1);
             draw_icon(cr, selected, r.x + (r.w - 18) / 2, 10, annotation_color(selected_color));
-            cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-            cairo_set_font_size(cr, 10);
-            cairo_text_extents_t extents;
-            cairo_text_extents(cr, names[i], &extents);
-            label(cr, {r.x + (r.w - extents.x_advance) / 2, 42}, names[i], 10, true);
+            toolbar_style::label(cr, r.x + r.w / 2, names[i]);
         }
         cairo_restore(cr);
-        draw_zoom_hint(cr);
+        draw_tool_hint(cr);
         draw_feedback(cr);
         if (palette_open) draw_palette(cr);
     } else if (!region && width >= 300 && height >= 80) {
@@ -1055,17 +1317,20 @@ bool Overlay::run() {
     zwlr_layer_surface_v1_set_exclusive_zone(layer, -1);
     zwlr_layer_surface_v1_set_keyboard_interactivity(layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
     static const wl_pointer_listener pointer_events{
-        .enter = [](void* data, auto*, uint32_t serial, wl_surface*, wl_fixed_t x, wl_fixed_t y) {
+        .enter = [](void* data, auto*, uint32_t serial, wl_surface* surface, wl_fixed_t x, wl_fixed_t y) {
             auto& self = *static_cast<Overlay*>(data);
+            if (surface != self.surface) return;
             self.cursor_serial = serial;
             self.set_pointer({wl_fixed_to_double(x), wl_fixed_to_double(y)});
         },
         .leave = [](void* data, auto*, uint32_t, wl_surface*) { static_cast<Overlay*>(data)->cursor_serial = 0; },
         .motion = [](void* data, auto*, uint32_t, wl_fixed_t x, wl_fixed_t y) {
-            static_cast<Overlay*>(data)->set_pointer({wl_fixed_to_double(x), wl_fixed_to_double(y)});
+            auto& self = *static_cast<Overlay*>(data);
+            if (self.cursor_serial) self.set_pointer({wl_fixed_to_double(x), wl_fixed_to_double(y)});
         },
         .button = [](void* data, auto*, uint32_t, uint32_t, uint32_t button, uint32_t state) {
-            if (button == BTN_LEFT) static_cast<Overlay*>(data)->press(state == WL_POINTER_BUTTON_STATE_PRESSED);
+            auto& self = *static_cast<Overlay*>(data);
+            if (self.cursor_serial && button == BTN_LEFT) self.press(state == WL_POINTER_BUTTON_STATE_PRESSED);
         },
         .axis = [](void*, auto*, uint32_t, uint32_t, wl_fixed_t) {},
         .frame = nullptr, .axis_source = nullptr, .axis_stop = nullptr, .axis_discrete = nullptr,
@@ -1144,6 +1409,7 @@ bool Overlay::run() {
     wl_surface_commit(surface);
     display.until(configured);
     while (!done) {
+        if (requested_pin) finish_pin();
         if (requested_export) finish_export();
         if (done) break;
         redraw();
@@ -1161,5 +1427,22 @@ bool Overlay::run() {
 
 bool select_region(Display& display, Output& output, Image& image, bool edit, Color accent,
                    const ExportImage& export_image) {
-    return Overlay(display, output, image, edit, accent, export_image).run();
+    std::unique_ptr<Pin> pin;
+    EditorState committed;
+    for (;;) {
+        {
+            // The previous pin and committed edits survive until a replacement
+            // is visible. Escape simply discards this working copy.
+            Overlay overlay(display, output, image, edit, accent, export_image, committed, pin.get());
+            if (overlay.run()) {
+                auto replacement = overlay.take_pin();
+                if (!replacement) return true; // Copy, Save or stdout.
+                committed = overlay.take_state();
+                pin = std::move(replacement);
+            } else if (!pin) {
+                return false;
+            }
+        }
+        if (!pin->wait()) return true;
+    }
 }
